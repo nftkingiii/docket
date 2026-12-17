@@ -1,0 +1,99 @@
+import { createApp } from "../src/app.ts";
+import type { Ctx } from "../src/core.ts";
+
+export type Route = [RegExp, (url: string, init?: RequestInit) => Response | Promise<Response>];
+export const json = (o: unknown, status = 200) => new Response(JSON.stringify(o), { status, headers: { "content-type": "application/json" } });
+export const text = (s: string, status = 200) => new Response(s, { status });
+
+const OFAC = "https://sanctionslistservice.ofac.treas.gov/api/PublicationPreview/exports";
+const nul = "-0- ";
+
+export const ETH = "0x252a8bd2319d8a555b872990601221b3a2053bce";
+export const TRX = "TNiq9AXBp9EjUqhDhrwrfvAA8U3GUQZH81";
+
+const SDN = [
+  `35096,"PUTIN, Vladimir Vladimirovich","individual","RUSSIA-EO14024",${nul},${nul},${nul},${nul},${nul},${nul},${nul},"DOB 07 Oct 1952; POB Saint Petersburg, Russia; nationality Russia; Gender Male."`,
+  `1,"QADHAFI, Muammar Mohammed Abu Minyar","individual","LIBYA2",${nul},${nul},${nul},${nul},${nul},${nul},${nul},"DOB 07 Jun 1942; nationality Libya."`,
+  `4632,"BANK MARKAZI JOMHOURI ISLAMI IRAN",${nul},"IRAN] [SDGT",${nul},${nul},${nul},${nul},${nul},${nul},${nul},"Additional Sanctions Information - Subject to Secondary Sanctions; Digital Currency Address - ETH ${ETH}; alt. Digital Currency Address - TRX ${TRX};\nSecondary sanctions risk: section 1(b)."`,
+  `9001,"GAXIOLA GARCIA, Maria Elena","individual","SDNTK",${nul},${nul},${nul},${nul},${nul},${nul},${nul},"DOB 1970."`,
+].join("\r\n");
+const ALT = [`35096,1,"aka","PUTIN, Vladimir",${nul}`, `1,2,"aka","GADHAFI, Mu'ammar",${nul}`].join("\r\n");
+const ADD = [`35096,1,${nul},"Moscow","Russia",${nul}`, `1,2,${nul},"Tripoli","Libya",${nul}`].join("\r\n");
+const CONS_PRIM = `9640,"ABU TEIR, Mohammed","individual","NS-PLC",${nul},${nul},${nul},${nul},${nul},${nul},${nul},"DOB 1951; POB Umm Tuba."`;
+
+const UN_XML = `<?xml version="1.0" encoding="UTF-8"?>
+<CONSOLIDATED_LIST dateGenerated="2026-12-17T00:00:03.694Z"><INDIVIDUALS>
+<INDIVIDUAL><DATAID>1</DATAID><FIRST_NAME>JOSEPH</FIRST_NAME><SECOND_NAME>KONY</SECOND_NAME><UN_LIST_TYPE>Al-Qaida</UN_LIST_TYPE><REFERENCE_NUMBER>UGi.001</REFERENCE_NUMBER>
+<NATIONALITY><VALUE>Uganda</VALUE></NATIONALITY>
+<INDIVIDUAL_ALIAS><QUALITY>Good</QUALITY><ALIAS_NAME>Joseph Rao Kony</ALIAS_NAME></INDIVIDUAL_ALIAS>
+<INDIVIDUAL_ALIAS><QUALITY>Low</QUALITY><ALIAS_NAME>Lord</ALIAS_NAME></INDIVIDUAL_ALIAS>
+<INDIVIDUAL_DATE_OF_BIRTH><TYPE_OF_DATE>EXACT</TYPE_OF_DATE><YEAR>1964</YEAR></INDIVIDUAL_DATE_OF_BIRTH>
+</INDIVIDUAL></INDIVIDUALS><ENTITIES></ENTITIES></CONSOLIDATED_LIST>`;
+
+const UK_HEAD = "Last Updated,Unique ID,Name 1,Name 2,Name 6,Name type,Alias strength,Name non-latin script,Regime Name,Designation Type,Other Information,D.O.B,Nationality(/ies),Address Country";
+const UK_CSV = [
+  "Report Date: 17-Dec-2026",
+  UK_HEAD,
+  `04/08/2026,RUS0251,Vladimir,Vladimirovich,PUTIN,Primary Name,,,The Russia (Sanctions) (EU Exit) Regulations 2019,Individual,"Line one\nline two, with ""quotes""",07/10/1952,Russia,Russia`,
+  `04/08/2026,RUS0251,Vladimir,,PUTIN,Alias,Strong,Владимир Путин,The Russia (Sanctions) (EU Exit) Regulations 2019,Individual,,07/10/1952,Russia,`,
+  `04/08/2026,SYR0001,Bashar,,AL-ASSAD,Primary Name,,بشار الأسد,Syria,Individual,,11/09/1965,Syria,`,
+].join("\n");
+
+export const WB_COUNTRIES = [
+  { id: "DEU", iso2Code: "DE", name: "Germany", region: { id: "ECS" } },
+  { id: "USA", iso2Code: "US", name: "United States", region: { id: "NAC" } },
+  { id: "GBR", iso2Code: "GB", name: "United Kingdom", region: { id: "ECS" } },
+  { id: "KOR", iso2Code: "KR", name: "Korea, Rep.", region: { id: "EAS" } },
+  { id: "PRK", iso2Code: "KP", name: "Korea, Dem. People's Rep.", region: { id: "EAS" } },
+  { id: "WLD", iso2Code: "1W", name: "World", region: { id: "NA" } },
+];
+const wbSeries = (rows: [string, number | null][]) => json([{ page: 1, pages: 1, per_page: 100, total: rows.length }, rows.map(([date, value]) => ({ date, value }))]);
+
+export const NOW0 = Date.parse("2026-12-17T12:00:00Z");
+
+export interface Harness {
+  app: ReturnType<typeof createApp>;
+  calls: string[];
+  clock: { now: number };
+  /** make every request to a URL pattern fail with the given status */
+  breakAll: (on: boolean) => void;
+}
+
+export function mkApp(extra: Route[] = []): Harness {
+  const calls: string[] = [];
+  const clock = { now: NOW0 };
+  let broken = false;
+  const routes: Route[] = [
+    ...extra,
+    [/exports\/SDN\.CSV/, (_u, init) => (init?.method === "HEAD" ? new Response(null, { headers: { "last-modified": "Thu, 17 Dec 2026 19:33:07 GMT" } }) : text(SDN))],
+    [/exports\/ALT\.CSV/, () => text(ALT)],
+    [/exports\/ADD\.CSV/, () => text(ADD)],
+    [/exports\/CONS_PRIM\.CSV/, (_u, init) => (init?.method === "HEAD" ? new Response(null, { headers: { "last-modified": "Thu, 17 Dec 2026 19:00:00 GMT" } }) : text(CONS_PRIM))],
+    [/exports\/CONS_ALT\.CSV/, () => text("")],
+    [/exports\/CONS_ADD\.CSV/, () => text("")],
+    [/scsanctions\.un\.org/, () => text(UN_XML)],
+    [/sanctionslist\.fcdo\.gov\.uk/, () => text(UK_CSV)],
+    [/webgate\.ec\.europa\.eu/, () => text("<html>Server temporarily unavailable</html>", 200)],
+    [/worldbank\.org\/v2\/country\/all/, () => json([{ page: 1, total: 6 }, WB_COUNTRIES])],
+    [/country\/DEU\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 3.711], ["2024", 3.4], ["2023", null]])],
+    [/country\/DEU\/indicator\/FP\.CPI\.TOTL\.ZG/, () => wbSeries([["2025", null], ["2024", 2.26]])],
+    [/country\/USA\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 4.1]])],
+    [/country\/WLD\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 4.9]])],
+    [/datamapper\/api\/v1\/LUR/, () => json({ values: { LUR: { DEU: { "2025": 3.8, "2026": 4.0 } } } })],
+  ];
+  const ctx: Ctx = {
+    now: () => clock.now,
+    timeoutMs: 1000,
+    listTimeoutMs: 1000,
+    fetch: async (url, init) => {
+      calls.push(url);
+      if (broken) return new Response("down", { status: 503 });
+      for (const [re, f] of routes) if (re.test(url)) return f(url, init);
+      return new Response("not found", { status: 404 });
+    },
+  };
+  return { app: createApp(ctx), calls, clock, breakAll: (on) => (broken = on) };
+}
+
+export const q = (s: string) => new URLSearchParams(s);
+export { UK_CSV };

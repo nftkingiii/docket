@@ -1,0 +1,275 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { CsvParser } from "../src/csv.ts";
+import { parseEu } from "../src/lists.ts";
+import { looksLikeAddress, scoreNames, skeleton, tokenize } from "../src/names.ts";
+import { ETH, json, mkApp, q, TRX } from "./helpers.ts";
+
+const H = 3_600_000;
+
+// ------------------------------------------------------------------ sanctions
+
+test("an exact SDN name matches, with score, entry, programme, date of birth, country and list dates", async () => {
+  const { app } = mkApp();
+  const r = await app("/sanctions", q("name=Vladimir Putin"));
+  assert.equal(r.status, 200);
+  const b = r.body as any;
+  assert.equal(b.matched, true);
+  assert.equal(b.match_score, 1);
+  assert.equal(b.best_match, "PUTIN, Vladimir Vladimirovich");
+  assert.equal(b.best_match_list, "OFAC SDN");
+  assert.equal(b.programme, "RUSSIA-EO14024");
+  assert.equal(b.date_of_birth, "07 Oct 1952");
+  assert.match(b.country, /Russia/);
+  assert.ok(b.matches.length >= 2, "OFAC SDN and the UK list both name him");
+  assert.ok(b.lists.includes("OFAC SDN (2026-12-17)"));
+  assert.ok(b.lists.includes("UN Security Council (2026-12-17)"));
+  assert.ok(b.lists.includes("UK Sanctions List (17-Dec-2026)"));
+  assert.equal(b.lists_unavailable, "EU Consolidated", "the EU endpoint is down in this fixture and says so");
+  assert.match(b.answer, /^Matched:/);
+  assert.ok(b.confidence >= 0.95);
+  assert.ok(b.reason.length > 10);
+});
+
+test("a transliteration near-match is caught: Moammar Kadhafi against QADHAFI, Muammar", async () => {
+  const { app } = mkApp();
+  const r = await app("/sanctions", q("name=Moammar Kadhafi"));
+  const b = r.body as any;
+  assert.equal(b.matched, true);
+  assert.equal(b.best_match, "QADHAFI, Muammar Mohammed Abu Minyar");
+  assert.ok(b.match_score >= 0.9 && b.match_score < 1, `score ${b.match_score}`);
+  assert.equal(b.programme, "LIBYA2");
+  // Cyrillic and Arabic script match the Latin listing through romanisation
+  const cy = (await app("/sanctions", q("name=Владимир Путин"))).body as any;
+  assert.equal(cy.matched, true);
+  const ar = (await app("/sanctions", q("name=بشار الأسد"))).body as any;
+  assert.equal(ar.matched, true);
+  assert.equal(ar.best_match_list, "UK Sanctions List");
+});
+
+test("a clean name is not matched, and neither is a common name that only partly overlaps a listing", async () => {
+  const { app } = mkApp();
+  const clean = (await app("/sanctions", q("name=John Smith"))).body as any;
+  assert.equal(clean.matched, false);
+  assert.equal(clean.match_score, 0);
+  assert.equal(clean.matches.length, 0);
+  assert.match(clean.answer, /^No match:/);
+  assert.ok(clean.confidence >= 0.8);
+  const single = (await app("/sanctions", q("name=Muammar"))).body as any;
+  assert.equal(single.matched, false, "one word does not match a listing of several words");
+  const garcia = (await app("/sanctions", q("name=Maria Garcia"))).body as any;
+  assert.equal(garcia.matched, false, "a second surname alone is only a possible match");
+  assert.equal(garcia.possible_matches[0].listed_name, "GAXIOLA GARCIA, Maria Elena");
+});
+
+test("a conflicting date of birth turns a name hit into a possible match", async () => {
+  const { app } = mkApp();
+  const same = (await app("/sanctions", q("name=Vladimir Putin&dob=1952-10-07"))).body as any;
+  assert.equal(same.matched, true);
+  assert.equal(same.matches[0].dob_match, true);
+  const other = (await app("/sanctions", q("name=Vladimir Putin&dob=1990"))).body as any;
+  assert.equal(other.matched, false);
+  assert.equal(other.possible_matches[0].dob_conflict, true);
+});
+
+test("a sanctioned wallet matches exactly in any letter case; a clean wallet does not", async () => {
+  const { app } = mkApp();
+  const hit = (await app("/sanctions", q(`name=${ETH}`))).body as any;
+  assert.equal(hit.query_type, "wallet");
+  assert.equal(hit.matched, true);
+  assert.equal(hit.match_score, 1);
+  assert.equal(hit.best_match, "BANK MARKAZI JOMHOURI ISLAMI IRAN");
+  assert.equal(hit.programme, "IRAN; SDGT");
+  assert.deepEqual(hit.lists.map((l: string) => l.split(" (")[0]), ["OFAC SDN", "OFAC Consolidated"]);
+  assert.match(hit.answer, /^Matched: wallet/);
+  const upper = (await app("/sanctions", q(`address=0x${ETH.slice(2).toUpperCase()}`))).body as any;
+  assert.equal(upper.matched, true);
+  const tron = (await app("/sanctions", q(`name=${TRX}`))).body as any;
+  assert.equal(tron.matched, true, "base58 addresses match too");
+  const lowerTron = (await app("/sanctions", q(`name=${TRX.toLowerCase()}`))).body as any;
+  assert.equal(lowerTron.matched, false, "non-EVM addresses are case-sensitive");
+  const clean = (await app("/sanctions", q("name=0x0000000000000000000000000000000000000001"))).body as any;
+  assert.equal(clean.matched, false);
+  assert.equal(clean.query_type, "wallet");
+});
+
+test("a missing or oversized name is refused", async () => {
+  const { app } = mkApp();
+  assert.equal((await app("/sanctions", q(""))).status, 400);
+  assert.equal((await app("/sanctions", q("name=" + "a".repeat(600)))).status, 400);
+  const r = await app("/sanctions", q("name=%21%21"));
+  assert.equal(r.status, 400);
+  assert.equal((r.body as any).error, "name_has_no_letters");
+});
+
+test("a stale SDN list is refused: an hour-old copy is served when refresh fails, a day-old one is not", async () => {
+  const h = mkApp();
+  assert.equal(((await h.app("/sanctions", q("name=Vladimir Putin"))).body as any).matched, true);
+  h.breakAll(true);
+
+  h.clock.now += 7 * H; // due for refresh (6 h) but still inside the 24 h ceiling
+  const before = h.calls.length;
+  const ok = await h.app("/sanctions", q("name=Vladimir Putin"));
+  await h.app.store.settled(); // the background refresh the request started; every download fails
+  assert.equal(ok.status, 200, "failed refresh keeps serving the loaded list");
+  assert.ok(h.calls.length > before, "a refresh was attempted");
+
+  h.clock.now += 18 * H; // 25 h since the last good load
+  const stale = await h.app("/sanctions", q("name=Vladimir Putin"));
+  assert.equal(stale.status, 503);
+  assert.equal((stale.body as any).error, "lists_stale");
+  const wallet = await h.app("/sanctions", q(`name=${ETH}`));
+  assert.equal(wallet.status, 503, "wallets are refused too");
+
+  h.breakAll(false); // upstream recovers; a failed list is retried after 5 minutes, then the next request waits for it
+  h.clock.now += 6 * 60_000;
+  const back = await h.app("/sanctions", q("name=Vladimir Putin"));
+  assert.equal(back.status, 200);
+  assert.equal((back.body as any).matched, true);
+});
+
+test("lists reload after the refresh interval and new data is used", async () => {
+  const h = mkApp();
+  await h.app("/sanctions", q("name=x1"));
+  const n = h.calls.filter((c) => /exports\/SDN\.CSV/.test(c)).length;
+  h.clock.now += 5 * H;
+  await h.app("/sanctions", q("name=Vladimir Putin"));
+  await h.app.store.settled();
+  assert.equal(h.calls.filter((c) => /exports\/SDN\.CSV/.test(c)).length, n, "no reload inside 6 h");
+  h.clock.now += 2 * H;
+  await h.app("/sanctions", q("name=Vladimir Putin"));
+  await h.app.store.settled();
+  assert.ok(h.calls.filter((c) => /exports\/SDN\.CSV/.test(c)).length > n, "reload after 6 h");
+});
+
+test("the OFAC list that cannot load at all leaves no answer rather than a guess", async () => {
+  const h = mkApp([[/exports\/SDN\.CSV/, () => new Response("nope", { status: 500 })]]);
+  const r = await h.app("/sanctions", q("name=Vladimir Putin"));
+  assert.equal(r.status, 503);
+});
+
+// ------------------------------------------------------------------ macro
+
+test("unemployment: latest and a given year, with value, period, unit and series code, and no date= parameter", async () => {
+  const { app, calls } = mkApp();
+  const r = await app("/macro", q("indicator=unemployment rate&country=Germany"));
+  const b = r.body as any;
+  assert.equal(r.status, 200);
+  assert.equal(b.rate_pct, 3.711);
+  assert.equal(b.value, 3.711);
+  assert.equal(b.period, "2025");
+  assert.equal(b.unit, "percent");
+  assert.equal(b.series_code, "SL.UEM.TOTL.ZS");
+  assert.match(b.source, /World Bank/);
+  assert.match(b.answer, /3\.711/);
+  assert.ok(b.confidence >= 0.9);
+  const y = (await app("/macro", q("indicator=unemployment rate&country=DE&year=2024"))).body as any;
+  assert.equal(y.rate_pct, 3.4);
+  assert.equal(y.year, 2024);
+  assert.ok(calls.filter((c) => c.includes("worldbank.org")).every((c) => !c.includes("date=")), "the World Bank firewall blocks date=");
+  const us = (await app("/macro", q("indicator=Unemployment&country=usa"))).body as any;
+  assert.equal(us.country, "United States");
+  assert.equal(us.rate_pct, 4.1);
+  const kr = (await app("/macro", q("indicator=unemployment rate&country=World"))).body as any;
+  assert.equal(kr.country_code, "WLD");
+});
+
+test("other indicators carry their unit; a null latest year falls back to the newest real observation", async () => {
+  const { app } = mkApp();
+  const b = (await app("/macro", q("indicator=inflation&country=Germany"))).body as any;
+  assert.equal(b.year, 2024);
+  assert.equal(b.series_code, "FP.CPI.TOTL.ZG");
+});
+
+test("a year the World Bank has no value for falls back to the IMF and says it is a projection", async () => {
+  const { app } = mkApp();
+  const b = (await app("/macro", q("indicator=unemployment rate&country=Germany&year=2026"))).body as any;
+  assert.equal(b.rate_pct, 4);
+  assert.equal(b.series_code, "LUR");
+  assert.match(b.source, /IMF/);
+  assert.equal(b.projection, true);
+  assert.ok(b.confidence < 0.8);
+});
+
+test("an unknown country, an unknown indicator, a bad year and an empty year are refused", async () => {
+  const { app } = mkApp();
+  const c = await app("/macro", q("indicator=unemployment rate&country=Atlantis"));
+  assert.equal(c.status, 400);
+  assert.equal((c.body as any).error, "unknown_country");
+  const i = await app("/macro", q("indicator=happiness index&country=Germany"));
+  assert.equal(i.status, 400);
+  assert.equal((i.body as any).error, "unknown_indicator");
+  assert.ok(String((i.body as any).supported).includes("unemployment rate"));
+  assert.equal((await app("/macro", q("indicator=unemployment rate&country=Germany&year=1800"))).status, 400);
+  assert.equal((await app("/macro", q("indicator=unemployment rate&country=Germany&year=1999"))).status, 404, "no observation in either source");
+  assert.equal((await app("/macro", q("country=Germany"))).status, 400);
+});
+
+test("an upstream block page (HTML with a 200) is a 502, not a made-up value", async () => {
+  const { app } = mkApp([[/country\/GBR\/indicator/, () => new Response("<html>5xx Error Page</html>", { status: 200 })]]);
+  const r = await app("/macro", q("indicator=unemployment rate&country=UK"));
+  assert.equal(r.status, 502);
+});
+
+// ------------------------------------------------------------------ plumbing
+
+test("every reply carries answer, confidence and reason; unknown paths are 404", async () => {
+  const { app } = mkApp();
+  for (const [p, s] of [["/sanctions", "name=John Smith"], ["/macro", "indicator=unemployment rate&country=Germany"]] as const) {
+    const b = (await app(p, q(s))).body as any;
+    assert.equal(typeof b.answer, "string");
+    assert.ok(b.answer.length > 0);
+    assert.equal(typeof b.confidence, "number");
+    assert.ok(b.confidence > 0 && b.confidence <= 1);
+    assert.ok(b.reason.length > 0);
+  }
+  assert.equal((await app("/nope", q(""))).status, 404);
+});
+
+test("the CSV parser handles quoted newlines, doubled quotes and chunk boundaries", () => {
+  const rows: string[][] = [];
+  const p = new CsvParser((r) => rows.push(r));
+  const src = 'a,"b ""x"",\ny",c\r\n1,,3\n"last"';
+  for (let i = 0; i < src.length; i += 3) p.push(src.slice(i, i + 3));
+  p.end();
+  assert.deepEqual(rows, [["a", 'b "x",\ny', "c"], ["1", "", "3"], ["last"]]);
+});
+
+test("name tools: romanisation, skeletons, scoring and address detection", () => {
+  assert.deepEqual(tokenize("Владимир Путин"), ["vladimir", "putin"]);
+  assert.deepEqual(tokenize("Bashar al-Assad"), ["bashar", "assad"]);
+  assert.deepEqual(tokenize("GADHAFI, Mu'ammar"), ["gadhafi", "muammar"]);
+  assert.deepEqual(tokenize("Acme Trading LLC"), ["acme", "trading"]);
+  assert.equal(skeleton("mohammed"), skeleton("muhammad"));
+  assert.equal(skeleton("qadhafi"), skeleton("gaddafi"));
+  assert.ok(scoreNames(["angela", "merkel"], ["miguel", "angel"]).score < 0.8);
+  assert.ok(scoreNames(["vladimir", "putin"], ["putin", "vladimir", "vladimirovich"]).score >= 0.9);
+  assert.equal(looksLikeAddress(ETH), true);
+  assert.equal(looksLikeAddress("Vladimir Putin"), false);
+  assert.equal(looksLikeAddress("Mohammed"), false);
+});
+
+test("the EU list parser reads names, programmes, birth dates and countries, and rejects an error page", () => {
+  const xml = `<export generationDate="2026-12-16T10:00:00.000+01:00"><sanctionEntity logicalId="9" euReferenceNumber="EU.9.1">
+    <regulation programme="UKR" /><subjectType code="person" />
+    <nameAlias wholeName="Vladimir PUTIN" strong="true" /><nameAlias wholeName="Wladimir Putin" strong="false" />
+    <birthdate birthdate="1952-10-07" year="1952" /><citizenship countryDescription="RUSSIAN FEDERATION" /></sanctionEntity></export>`;
+  const l = parseEu(xml);
+  assert.equal(l.published, "2026-12-16");
+  assert.equal(l.entries.length, 1);
+  assert.equal(l.entries[0]!.programs[0], "UKR");
+  assert.equal(l.entries[0]!.names[1]!.weak, true);
+  assert.deepEqual(l.entries[0]!.dobs, ["1952-10-07"]);
+  assert.deepEqual(l.entries[0]!.countries, ["RUSSIAN FEDERATION"]);
+  assert.throws(() => parseEu("<html>Server temporarily unavailable</html>"));
+});
+
+test("when the EU list is up it is screened too", async () => {
+  const xml = `<export generationDate="2026-12-16T10:00:00.000+01:00"><sanctionEntity logicalId="9" euReferenceNumber="EU.9.1"><regulation programme="BLR" /><subjectType code="person" /><nameAlias wholeName="Roman PROTASEVICH" strong="true" /></sanctionEntity></export>`;
+  const { app } = mkApp([[/webgate\.ec\.europa\.eu/, () => new Response(xml)]]);
+  const b = (await app("/sanctions", q("name=Roman Protasevich"))).body as any;
+  assert.equal(b.matched, true);
+  assert.equal(b.best_match_list, "EU Consolidated");
+  assert.equal(b.lists_unavailable, "none");
+  assert.ok(json({}) instanceof Response);
+});

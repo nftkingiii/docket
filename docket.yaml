@@ -1,0 +1,127 @@
+version: "1"
+kind: miner
+slug: docket
+protocol: generic
+name: Docket Sanctions Screening and Macro Indicators
+description: >
+  Sanctions screening of a person, company or crypto wallet against the official consolidated lists, downloaded from
+  their publishers and refreshed every 6 hours: OFAC SDN and OFAC Consolidated (non-SDN) from the US Treasury, the
+  UN Security Council Consolidated List, the UK Sanctions List (FCDO, which carries the OFSI designations) and the
+  EU consolidated list when its endpoint is up. Names and aliases are matched word by word after romanising Cyrillic
+  and Arabic script, with transliteration-aware fuzzy scoring, and every answer gives the score, the listed entry,
+  its programme and any date of birth or country. Wallets match exactly against the OFAC digital currency fields.
+  If the OFAC SDN list cannot be refreshed within 24 hours the miner refuses instead of answering from stale data.
+  Macro indicators (unemployment, inflation, GDP growth, GDP, GDP per capita, population, government debt, current
+  account) for any World Bank country, read live from the World Bank API with IMF DataMapper as fallback, each with
+  value, period, unit and source series code. No API keys.
+base_url: https://34-9-78-236.sslip.io/docket
+
+rate_limit_per_sec: 2
+cache_ttl_sec: 0
+circuit_threshold: 5
+circuit_cooldown_seconds: 30
+
+docs:
+  website: https://34-9-78-236.sslip.io/docket/health
+
+limitations:
+  - code: MAX_PARAM_LENGTH
+    message: every parameter must be at most 512 characters
+    param: name
+    property: length
+    value_num: 512
+    operator: lte
+  - code: LISTS_STALE
+    message: if the OFAC SDN list is older than 24 hours and cannot be refreshed, screening returns 503 lists_stale.
+  - code: WALLETS_OFAC_ONLY
+    message: only OFAC publishes wallet addresses, so a wallet is checked by exact match against OFAC alone.
+  - code: UNKNOWN_COUNTRY_OR_INDICATOR
+    message: an unknown country or indicator returns 400 unknown_country or unknown_indicator; a year with no observation returns 404 no_observation.
+
+endpoints:
+  - path: /sanctions
+    external_path: /sanctions
+    method: GET
+    description: >
+      SANCTIONS_SCREENING_MATCH_GENERAL. Answers "is this person, company or wallet on a sanctions list" with matched
+      true or false, the best fuzzy-match score (0 to 1), the matching list entries with their list, programme, date of
+      birth and country, and the lists checked with their publication dates. A name that looks like a crypto address
+      is checked as a wallet by exact match.
+    intents: [SANCTIONS_SCREENING_MATCH_GENERAL]
+    params:
+      query:
+        required:
+          - name: name
+            type: string
+            intents: ["*"]
+            description: "Person or entity name, or a crypto wallet address."
+
+  - path: /macro
+    external_path: /macro
+    method: GET
+    description: >
+      MACRO_ECONOMIC_INDICATOR_GENERAL. Answers "what is the unemployment rate (or inflation, GDP growth...) in this
+      country" with the value, period, unit and source series code from the World Bank, falling back to the IMF.
+      Without a year it returns the latest available observation.
+    intents: [MACRO_ECONOMIC_INDICATOR_GENERAL]
+    params:
+      query:
+        required:
+          - name: indicator
+            type: string
+            intents: ["*"]
+            description: "Indicator: unemployment rate, inflation, gdp growth, gdp, gdp per capita, population, government debt, current account balance."
+          - name: country
+            type: string
+            intents: ["*"]
+            description: "Country name, ISO2 or ISO3 code."
+        optional:
+          - name: year
+            type: integer
+            intents: ["*"]
+            description: "Year, 1960 to 2100; absent for the latest."
+
+input_schema:
+  type: object
+  properties:
+    name:
+      type: string
+      description: Person, company or wallet address to screen.
+    indicator:
+      type: string
+      description: Macro indicator, e.g. unemployment rate.
+    country:
+      type: string
+      description: Country name or ISO code.
+    year:
+      type: integer
+      description: Year; absent for the latest.
+
+semantics:
+  signal_mapping:
+    label_field: answer
+    confidence_field: confidence
+    reason_field: reason
+  supported_intents:
+    - SANCTIONS_SCREENING_MATCH_GENERAL
+    - MACRO_ECONOMIC_INDICATOR_GENERAL
+
+intent_mapping:
+  SANCTIONS_SCREENING_MATCH_GENERAL:
+    endpoint: /sanctions
+    input:
+      name: { from: name }
+    output:
+      name: { path: name }
+      matched: { path: matched }
+      matches: { path: matches }
+      lists: { path: lists }
+      match_score: { path: match_score }
+  MACRO_ECONOMIC_INDICATOR_GENERAL:
+    endpoint: /macro
+    input:
+      indicator: { from: indicator }
+      country: { from: country }
+      year: { from: year }
+    output:
+      rate_pct: { path: rate_pct }
