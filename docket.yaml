@@ -11,9 +11,10 @@ description: >
   and Arabic script, with transliteration-aware fuzzy scoring, and every answer gives the score, the listed entry,
   its programme and any date of birth or country. Wallets match exactly against the OFAC digital currency fields.
   If the OFAC SDN list cannot be refreshed within 24 hours the miner refuses instead of answering from stale data.
-  Macro indicators (unemployment, inflation, GDP growth, GDP, GDP per capita, population, government debt, current
-  account) for any World Bank country, read live from the World Bank API with IMF DataMapper as fallback, each with
-  value, period, unit and source series code. No API keys.
+  Macro: rate_pct is the unemployment rate (World Bank SL.UEM.TOTL.ZS, ILO modelled) for any World Bank country,
+  for the given year or the latest, with ILOSTAT and then IMF DataMapper as fallbacks. Another indicator named in the request
+  (inflation, GDP growth, GDP, GDP per capita, population, government debt, current account) is returned beside it
+  in the requested_* fields. No API keys.
 base_url: https://34-9-78-236.sslip.io/docket
 
 rate_limit_per_sec: 2
@@ -35,8 +36,8 @@ limitations:
     message: if the OFAC SDN list is older than 24 hours and cannot be refreshed, screening returns 503 lists_stale.
   - code: WALLETS_OFAC_ONLY
     message: only OFAC publishes wallet addresses, so a wallet is checked by exact match against OFAC alone.
-  - code: UNKNOWN_COUNTRY_OR_INDICATOR
-    message: an unknown country or indicator returns 400 unknown_country or unknown_indicator; a year with no observation returns 404 no_observation.
+  - code: UNKNOWN_COUNTRY
+    message: an unknown country returns 400 unknown_country; a year with no unemployment observation returns 404 no_observation.
 
 endpoints:
   - path: /sanctions
@@ -60,9 +61,10 @@ endpoints:
     external_path: /macro
     method: GET
     description: >
-      MACRO_ECONOMIC_INDICATOR_GENERAL. Answers "what is the unemployment rate (or inflation, GDP growth...) in this
-      country" with the value, period, unit and source series code from the World Bank, falling back to the IMF.
-      Without a year it returns the latest available observation.
+      MACRO_ECONOMIC_INDICATOR_GENERAL. Answers "what is the unemployment rate in this country" with rate_pct, the
+      year used, unit and source series code from the World Bank, falling back to ILOSTAT and the IMF. Without a year it returns
+      the latest available. Any other indicator asked for comes back in requested_value and requested_series, or is
+      marked unavailable; rate_pct stays the unemployment rate.
     intents: [MACRO_ECONOMIC_INDICATOR_GENERAL]
     params:
       query:

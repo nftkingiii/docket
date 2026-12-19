@@ -174,11 +174,73 @@ test("unemployment: latest and a given year, with value, period, unit and series
   assert.equal(kr.country_code, "WLD");
 });
 
-test("other indicators carry their unit; a null latest year falls back to the newest real observation", async () => {
+test("rate_pct is always the unemployment rate; another indicator is answered beside it in requested_* (the five validator inputs)", async () => {
   const { app } = mkApp();
-  const b = (await app("/macro", q("indicator=inflation&country=Germany"))).body as any;
-  assert.equal(b.year, 2024);
-  assert.equal(b.series_code, "FP.CPI.TOTL.ZG");
+  const us = (await app("/macro", q("country=US&indicator=T10Y2Y&year=2024"))).body as any;
+  assert.equal(us.rate_pct, 4.046, "an unknown FRED-style code is not refused");
+  assert.equal(us.year, 2024);
+  assert.equal(us.series_code, "SL.UEM.TOTL.ZS");
+  assert.equal(us.requested_indicator, "T10Y2Y");
+  assert.equal(us.requested_available, false);
+  assert.equal(us.requested_value, undefined);
+  assert.match(us.answer, /unemployment rate/);
+  assert.match(us.answer, /T10Y2Y/);
+
+  const au = (await app("/macro", q("country=AUS&indicator=inflation"))).body as any;
+  assert.equal(au.rate_pct, 4.2, "latest year, unemployment, not inflation");
+  assert.equal(au.year, 2025);
+  assert.equal(au.requested_value, 3.2);
+  assert.equal(au.requested_series, "FP.CPI.TOTL.ZG");
+  assert.equal(au.requested_available, true);
+
+  const sn = (await app("/macro", q("country=Senegal&indicator=unemployment rate&year=2018"))).body as any;
+  assert.equal(sn.rate_pct, 3.453, "the first World Bank call fails and is retried");
+  assert.equal(sn.requested_indicator, undefined);
+
+  const lk = (await app("/macro", q("country=Sri Lanka&indicator=gdp growth&year=2023"))).body as any;
+  assert.equal(lk.rate_pct, 4.7);
+  assert.equal(lk.requested_value, -2.3);
+  assert.equal(lk.requested_series, "NY.GDP.MKTP.KD.ZG");
+
+  const tr = (await app("/macro", q("country=T\u00fcrkiye&indicator=inflation&year=2022"))).body as any;
+  assert.equal(tr.rate_pct, 10.5);
+  assert.equal(tr.requested_value, 72.3);
+  assert.match(tr.answer, /72\.3/);
+});
+
+test("no year gives the latest unemployment observation and says which year it is", async () => {
+  const { app } = mkApp();
+  const b = (await app("/macro", q("country=Germany&indicator=unemployment rate"))).body as any;
+  assert.equal(b.rate_pct, 3.711);
+  assert.equal(b.year, 2025);
+  assert.equal(b.requested_year_asked, "latest");
+});
+
+test("when the World Bank is down, ILOSTAT answers, and neither fallback ever reports a future year as the latest", async () => {
+  const ilo = "ref_area,source,indicator,sex,classif1,time,obs_value,obs_status\nAUS,x,y,SEX_T,a,2029,4.785,\nAUS,x,y,SEX_T,a,2025,4.197,R\nAUS,x,y,SEX_T,a,2023,3.668,R\n";
+  const down = () => new Response("<html>5xx Error Page</html>", { status: 502 });
+  const { app } = mkApp([[/worldbank\.org/, down], [/rplumber\.ilo\.org.*ref_area=AUS/, () => new Response(ilo)]]);
+  const au = (await app("/macro", q("country=AUS&indicator=unemployment rate"))).body as any;
+  assert.equal(au.rate_pct, 4.197);
+  assert.equal(au.year, 2025, "not the 2029 projection");
+  assert.equal(au.series_code, "UNE_2EAP_SEX_AGE_RT_A");
+  assert.match(au.source, /ILOSTAT/);
+  assert.equal(au.country, "Australia", "the bundled country list covers a World Bank outage");
+  const de = (await app("/macro", q("country=Germany&indicator=unemployment rate"))).body as any;
+  assert.equal(de.year, 2025, "IMF fallback also stops at the last completed year");
+  assert.equal(de.rate_pct, 3.8);
+});
+
+test("World Bank series are cached for 12 hours", async () => {
+  const h = mkApp();
+  await h.app("/macro", q("country=Germany&indicator=unemployment rate"));
+  const n = h.calls.filter((c) => /indicator\/SL\.UEM/.test(c)).length;
+  h.clock.now += 11 * H;
+  await h.app("/macro", q("country=Germany&indicator=unemployment rate"));
+  assert.equal(h.calls.filter((c) => /indicator\/SL\.UEM/.test(c)).length, n);
+  h.clock.now += 2 * H;
+  await h.app("/macro", q("country=Germany&indicator=unemployment rate"));
+  assert.equal(h.calls.filter((c) => /indicator\/SL\.UEM/.test(c)).length, n + 1);
 });
 
 test("a year the World Bank has no value for falls back to the IMF and says it is a projection", async () => {
@@ -191,18 +253,18 @@ test("a year the World Bank has no value for falls back to the IMF and says it i
   assert.ok(b.confidence < 0.8);
 });
 
-test("an unknown country, an unknown indicator, a bad year and an empty year are refused", async () => {
+test("an unknown country, a bad year, a year with no data and a missing country are refused", async () => {
   const { app } = mkApp();
   const c = await app("/macro", q("indicator=unemployment rate&country=Atlantis"));
   assert.equal(c.status, 400);
   assert.equal((c.body as any).error, "unknown_country");
   const i = await app("/macro", q("indicator=happiness index&country=Germany"));
-  assert.equal(i.status, 400);
-  assert.equal((i.body as any).error, "unknown_indicator");
-  assert.ok(String((i.body as any).supported).includes("unemployment rate"));
+  assert.equal(i.status, 200, "an unknown indicator is answered with the unemployment rate, not refused");
+  assert.equal((i.body as any).requested_available, false);
   assert.equal((await app("/macro", q("indicator=unemployment rate&country=Germany&year=1800"))).status, 400);
   assert.equal((await app("/macro", q("indicator=unemployment rate&country=Germany&year=1999"))).status, 404, "no observation in either source");
-  assert.equal((await app("/macro", q("country=Germany"))).status, 400);
+  assert.equal((await app("/macro", q("indicator=unemployment rate"))).status, 400, "no country");
+  assert.equal((await app("/macro", q("country=Germany"))).status, 200, "no indicator still gets the unemployment rate");
 });
 
 test("an upstream block page (HTML with a 200) is a 502, not a made-up value", async () => {

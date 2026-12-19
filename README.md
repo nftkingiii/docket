@@ -6,7 +6,7 @@ one runtime dependency (`tsx`).
 | Endpoint | Intent | Scored field |
 | --- | --- | --- |
 | `GET /sanctions?name=` | `SANCTIONS_SCREENING_MATCH_GENERAL` | `matched` (bool) |
-| `GET /macro?indicator=&country=&year=` | `MACRO_ECONOMIC_INDICATOR_GENERAL` | `rate_pct` (number) |
+| `GET /macro?indicator=&country=&year=` | `MACRO_ECONOMIC_INDICATOR_GENERAL` | `rate_pct` (unemployment rate) |
 
 Every reply carries `answer`, `confidence` and `reason` (`src/explain.ts`), which `docket.yaml` maps as the
 `signal_mapping`. Field names follow the live schemas at `devnode.telegraphprotocol.com/engine/v1/intents/<ID>` as flat
@@ -59,18 +59,25 @@ caps the V8 heap at 320 MB, and the loader was run with a 256 MB cap to confirm 
 
 ## Macro indicators
 
-World Bank API first, IMF DataMapper as fallback for a year the World Bank has no value for. Indicators: `unemployment rate`
-(`SL.UEM.TOTL.ZS`), `inflation`, `gdp growth`, `gdp`, `gdp per capita`, `population`, `government debt`, `current account
-balance`, with common aliases ("cpi", "unemployment"). Country by name, ISO2 or ISO3 (World Bank names, plus aliases such as
-"USA", "UK", "South Korea"); `World` and other aggregates work for the World Bank leg. No year means the latest non-null
-observation.
+The intent scores only `rate_pct`, which its schema defines as the unemployment rate. So `rate_pct` is **always**
+World Bank `SL.UEM.TOTL.ZS` (ILO modelled) for the country and year, or the latest available year when none is given
+(`year` says which), whatever `indicator` says. Fallbacks: ILOSTAT (`UNE_2EAP_SEX_AGE_RT_A`, the same ILO modelled series,
+keyless), then the IMF DataMapper (`LUR`). Both publish projections, so with no year they stop at the last completed
+year. A bundled snapshot of the World Bank country list (`src/countries.json`) keeps country lookup working during a
+World Bank outage.
 
-Reply: `value`, `rate_pct` (percent-unit indicators only), `period`, `year`, `unit`, `series_code`, `source`, `source_url`,
-`projection` (true when the IMF value is for the current year or later, which lowers confidence to 0.7).
+Another indicator (`inflation`, `gdp growth`, `gdp`, `gdp per capita`, `population`, `government debt`, `current account
+balance`) is returned beside it in `requested_indicator`, `requested_value`, `requested_series`, `requested_year` and
+`requested_unit`, and `answer` says so. A name this miner does not serve (for example `T10Y2Y`) sets
+`requested_available: false`; it is never refused.
 
-Refusals: unknown country 400 `unknown_country`, unknown indicator 400 `unknown_indicator` (with the supported list), year
-outside 1960 to 2100 400 `bad_year`, no value in either source 404 `no_observation`, an upstream outage or block page 502
-(never reported as "no data").
+Country by name, ISO2 or ISO3 (World Bank names, plus aliases such as "USA", "UK", "South Korea", "Türkiye").
+
+Reliability: World Bank calls have a 20 s timeout and one retry, and series are cached for 12 hours. No macro data is
+prefetched.
+
+Refusals: unknown country 400 `unknown_country`, year outside 1960 to 2100 400 `bad_year`, no unemployment value in
+either source 404 `no_observation`, an upstream outage or block page 502 (never reported as "no data").
 
 Two upstream facts found while building it: the World Bank firewall returns an HTML block page for some clients when a
 `date=` parameter is sent, so Docket fetches the whole (small) series and picks the year itself; and the IMF
@@ -81,12 +88,12 @@ its SDMX endpoints need an exact dataflow and key per dataset, and the World Ban
 
 ```powershell
 npm ci
-npm test            # 19 offline tests with a fake fetch
+npm test            # 22 offline tests with a fake fetch
 npm run typecheck
 $env:PORT = 8100; npm start
 ```
 
-`DOCKET_REFRESH_HOURS` (default 6), `DOCKET_LIMIT_PER_MINUTE` (default 240 per IP), `PORT`, `HOST`. The first load takes
+`DOCKET_PRELOAD=0` (skip loading the sanctions lists at startup; the first screening then waits for them), `DOCKET_REFRESH_HOURS` (default 6), `DOCKET_LIMIT_PER_MINUTE` (default 240 per IP), `PORT`, `HOST`. The first load takes
 about 100 seconds (the UK file is slow); until the OFAC SDN list is in, `/sanctions` waits for it, then answers.
 `/health` and `/docket.yaml` are served directly. Behind Caddy it lives at `https://34-9-78-236.sslip.io/docket`.
 

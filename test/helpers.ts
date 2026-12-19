@@ -45,10 +45,15 @@ export const WB_COUNTRIES = [
   { id: "GBR", iso2Code: "GB", name: "United Kingdom", region: { id: "ECS" } },
   { id: "KOR", iso2Code: "KR", name: "Korea, Rep.", region: { id: "EAS" } },
   { id: "PRK", iso2Code: "KP", name: "Korea, Dem. People's Rep.", region: { id: "EAS" } },
+  { id: "AUS", iso2Code: "AU", name: "Australia", region: { id: "EAS" } },
+  { id: "LKA", iso2Code: "LK", name: "Sri Lanka", region: { id: "SAS" } },
+  { id: "TUR", iso2Code: "TR", name: "Turkiye", region: { id: "ECS" } },
+  { id: "SEN", iso2Code: "SN", name: "Senegal", region: { id: "SSF" } },
   { id: "WLD", iso2Code: "1W", name: "World", region: { id: "NA" } },
 ];
 const wbSeries = (rows: [string, number | null][]) => json([{ page: 1, pages: 1, per_page: 100, total: rows.length }, rows.map(([date, value]) => ({ date, value }))]);
 
+let senFails = 1; // the first Senegal request times out; the retry succeeds
 export const NOW0 = Date.parse("2026-12-17T12:00:00Z");
 
 export interface Harness {
@@ -77,9 +82,16 @@ export function mkApp(extra: Route[] = []): Harness {
     [/worldbank\.org\/v2\/country\/all/, () => json([{ page: 1, total: 6 }, WB_COUNTRIES])],
     [/country\/DEU\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 3.711], ["2024", 3.4], ["2023", null]])],
     [/country\/DEU\/indicator\/FP\.CPI\.TOTL\.ZG/, () => wbSeries([["2025", null], ["2024", 2.26]])],
-    [/country\/USA\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 4.1]])],
+    [/country\/USA\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 4.1], ["2024", 4.046]])],
+  [/country\/AUS\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 4.2], ["2024", 4.0]])],
+  [/country\/AUS\/indicator\/FP\.CPI\.TOTL\.ZG/, () => wbSeries([["2025", 3.2], ["2024", 3.2]])],
+  [/country\/LKA\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2023", 4.7], ["2022", 5.1]])],
+  [/country\/LKA\/indicator\/NY\.GDP\.MKTP\.KD\.ZG/, () => wbSeries([["2023", -2.3], ["2022", -7.3]])],
+  [/country\/TUR\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2022", 10.5], ["2021", 12]])],
+  [/country\/TUR\/indicator\/FP\.CPI\.TOTL\.ZG/, () => wbSeries([["2022", 72.3], ["2021", 19.6]])],
+  [/country\/SEN\/indicator\/SL\.UEM\.TOTL\.ZS/, () => (senFails-- > 0 ? new Response("slow", { status: 504 }) : wbSeries([["2018", 3.453], ["2017", 3.1]]))],
     [/country\/WLD\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 4.9]])],
-    [/datamapper\/api\/v1\/LUR/, () => json({ values: { LUR: { DEU: { "2025": 3.8, "2026": 4.0 } } } })],
+    [/datamapper\/api\/v1\/LUR/, () => json({ values: { LUR: { DEU: { "2025": 3.8, "2026": 4.0, "2031": 2.9 } } } })],
   ];
   const ctx: Ctx = {
     now: () => clock.now,

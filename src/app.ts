@@ -7,7 +7,7 @@ import { SanctionsStore } from "./store.ts";
 export const defaultCtx = (): Ctx => ({
   fetch: (url, init) => fetch(url, init),
   now: () => Date.now(),
-  timeoutMs: 8000,
+  timeoutMs: 20_000,
   listTimeoutMs: 120_000,
 });
 

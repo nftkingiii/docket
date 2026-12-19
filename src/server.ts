@@ -65,5 +65,5 @@ server.listen(port, process.env.HOST ?? "0.0.0.0", () => console.log(`docket lis
 
 // load every sanctions list before the first request needs it, then check hourly whether a refresh is due
 const report = () => console.log("lists", JSON.stringify(handle.store.status()), "rss_mb", Math.round(process.memoryUsage().rss / 1048576));
-void handle.store.refresh().then(report);
+if (process.env.DOCKET_PRELOAD !== "0") void handle.store.refresh().then(report);
 setInterval(() => void handle.store.ensure().then(report, () => report()), 3_600_000).unref();
