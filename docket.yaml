@@ -15,7 +15,7 @@ description: >
   for the given year or the latest, with ILOSTAT and then IMF DataMapper as fallbacks. Another indicator named in the request
   (inflation, GDP growth, GDP, GDP per capita, population, government debt, current account) is returned beside it
   in the requested_* fields. No API keys.
-base_url: https://34-9-78-236.sslip.io/docket
+base_url: https://docket-hub.up.railway.app
 
 rate_limit_per_sec: 2
 cache_ttl_sec: 0
@@ -23,7 +23,7 @@ circuit_threshold: 5
 circuit_cooldown_seconds: 30
 
 docs:
-  website: https://34-9-78-236.sslip.io/docket/health
+  website: https://docket-hub.up.railway.app/health
 
 limitations:
   - code: MAX_PARAM_LENGTH

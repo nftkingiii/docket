@@ -95,6 +95,6 @@ $env:PORT = 8100; npm start
 
 `DOCKET_PRELOAD=0` (skip loading the sanctions lists at startup; the first screening then waits for them), `DOCKET_REFRESH_HOURS` (default 6), `DOCKET_LIMIT_PER_MINUTE` (default 240 per IP), `PORT`, `HOST`. The first load takes
 about 100 seconds (the UK file is slow); until the OFAC SDN list is in, `/sanctions` waits for it, then answers.
-`/health` and `/docket.yaml` are served directly. Behind Caddy it lives at `https://34-9-78-236.sslip.io/docket`.
+`/health` and `/docket.yaml` are served directly. Behind Caddy it lives at `https://docket-hub.up.railway.app`.
 
 `docket.yaml` has no `id` yet; that is assigned when the miner is registered.
