@@ -99,6 +99,109 @@ input_schema:
       type: integer
       description: Year; absent for the latest.
 
+output_schema:
+  type: object
+  description: Fields depend on the endpoint called; a field that does not apply is left out.
+  properties:
+    name:
+      type: string
+    query_type:
+      type: string
+    matched:
+      type: boolean
+    match_score:
+      type: number
+    match_count:
+      type: number
+    matches:
+      type: array
+    possible_matches:
+      type: array
+    closest_names:
+      type: array
+    lists:
+      type: array
+    lists_unavailable:
+      type: string
+    best_match:
+      type: string
+    best_match_list:
+      type: string
+    best_match_id:
+      type: string
+    best_match_type:
+      type: string
+    matched_alias:
+      type: string
+    programme:
+      type: string
+    date_of_birth:
+      type: string
+    country:
+      type: string
+    wallet:
+      type: string
+    exact:
+      type: boolean
+    checked_at:
+      type: string
+    answer:
+      type: string
+    confidence:
+      type: number
+    reason:
+      type: string
+    indicator:
+      type: string
+    indicator_name:
+      type: string
+    country_code:
+      type: string
+    year:
+      type: number
+    period:
+      type: string
+    frequency:
+      type: string
+    value:
+      type: number
+    unit:
+      type: string
+    series_code:
+      type: string
+    source:
+      type: string
+    source_url:
+      type: string
+    projection:
+      type: boolean
+    year_exact:
+      type: boolean
+    indicator_available:
+      type: boolean
+    rate_pct:
+      type: number
+    rate_pct_indicator:
+      type: string
+    rate_pct_name:
+      type: string
+    rate_pct_series:
+      type: string
+    rate_pct_year:
+      type: number
+    rate_pct_source:
+      type: string
+    rate_pct_year_exact:
+      type: boolean
+    year_asked:
+      type: string
+    retrieved_at:
+      type: string
+    indicator_note:
+      type: string
+    indicator_asked:
+      type: string
+
 semantics:
   signal_mapping:
     label_field: answer
