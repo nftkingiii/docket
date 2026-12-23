@@ -7,6 +7,8 @@ export interface Ctx {
   timeoutMs: number;
   /** timeout for whole sanctions-list downloads */
   listTimeoutMs: number;
+  /** pause before the one retry of a failed list download (default 1500) */
+  retryDelayMs?: number;
 }
 
 export class HttpError extends Error {
@@ -28,8 +30,8 @@ export const iso = (ms: number): string => new Date(ms).toISOString().replace(/\
 
 export const UA = "docket-miner/0.1";
 
-export async function getJson(ctx: Ctx, url: string): Promise<unknown> {
-  const r = await ctx.fetch(url, { headers: { "user-agent": UA, accept: "application/json" }, signal: AbortSignal.timeout(ctx.timeoutMs) });
+export async function getJson(ctx: Ctx, url: string, timeoutMs = ctx.timeoutMs): Promise<unknown> {
+  const r = await ctx.fetch(url, { headers: { "user-agent": UA, accept: "application/json" }, signal: AbortSignal.timeout(timeoutMs) });
   if (!r.ok) throw new Error(`http_${r.status}`);
   const text = await r.text();
   try {
@@ -40,11 +42,21 @@ export async function getJson(ctx: Ctx, url: string): Promise<unknown> {
   }
 }
 
-/** A list download: the Response is returned unread so callers can stream it. */
+/** A list download: the Response is returned unread so callers can stream it. One retry, for a dropped connection or a 5xx. */
 export async function getList(ctx: Ctx, url: string): Promise<Response> {
-  const r = await ctx.fetch(url, { headers: { "user-agent": UA }, redirect: "follow", signal: AbortSignal.timeout(ctx.listTimeoutMs) });
-  if (!r.ok) throw new Error(`http_${r.status}`);
-  return r;
+  let last: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, ctx.retryDelayMs ?? 1500));
+    try {
+      const r = await ctx.fetch(url, { headers: { "user-agent": UA }, redirect: "follow", signal: AbortSignal.timeout(ctx.listTimeoutMs) });
+      if (r.ok) return r;
+      last = new Error(`http_${r.status}`);
+      if (r.status < 500) break; // a 4xx will not change
+    } catch (e) {
+      last = e;
+    }
+  }
+  throw last;
 }
 
 export class TtlCache<V> {

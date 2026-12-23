@@ -8,6 +8,10 @@ export const REFRESH_MS = Number(process.env.DOCKET_REFRESH_HOURS ?? 6) * 3_600_
 export const MAX_AGE_MS = 24 * 3_600_000;
 /** A list that failed to load is retried after this long, not on every request. */
 export const RETRY_MS = 5 * 60_000;
+/** A list that has never loaded is retried much sooner: until it is in there is nothing to answer from. */
+export const FIRST_RETRY_MS = 20_000;
+/** How long a request right after start waits for the lists that are still loading. */
+export const INITIAL_WAIT_MS = 15_000;
 
 export const MATCH_MIN = 0.9;
 export const POSSIBLE_MIN = 0.8;
@@ -81,11 +85,14 @@ export class SanctionsStore {
   private vocab: string[] = [];
   private wallets = new Map<string, { entry: Entry; ccy: string; addr: string }[]>();
   private refreshing: Promise<void> | null = null;
+  private waiters: (() => void)[] = [];
+  private firstStart?: number; // wall-clock start of the first load, for the shared start-up wait
   private vocabCache: TtlCache<Map<string, number>>;
 
   constructor(
     private ctx: Ctx,
     defs: SourceDef[] = ALL_SOURCES,
+    private initialWaitMs = INITIAL_WAIT_MS,
   ) {
     this.sources = defs.map((def) => ({ def, entries: [] }));
     this.vocabCache = new TtlCache(REFRESH_MS, ctx.now, 4000);
@@ -94,15 +101,15 @@ export class SanctionsStore {
   // ------------------------------------------------------------ loading
 
   private isDue(s: SourceState): boolean {
-    const wait = s.loadedAt !== undefined && s.lastError === undefined ? REFRESH_MS : RETRY_MS;
+    const wait = s.loadedAt !== undefined && s.lastError === undefined ? REFRESH_MS : s.loadedAt === undefined ? FIRST_RETRY_MS : RETRY_MS;
     return s.lastAttempt === undefined || this.ctx.now() - s.lastAttempt >= wait;
   }
 
   /** Reload the lists now (all of them, or only those due). A list that fails keeps its previous data; nothing is thrown. */
   refresh(onlyDue = false): Promise<void> {
     if (!this.refreshing) {
+      this.firstStart ??= Date.now();
       this.refreshing = (async () => {
-        let changed = false;
         for (const s of this.sources) {
           if (onlyDue && !this.isDue(s)) continue;
           s.lastAttempt = this.ctx.now();
@@ -113,17 +120,31 @@ export class SanctionsStore {
             s.loadedAt = this.ctx.now();
             s.published = got.published;
             s.lastError = undefined;
-            changed = true;
+            this.reindex(); // each list is usable as soon as it is in, not when the slowest one is
           } catch (e) {
             s.lastError = e instanceof Error ? e.message : String(e);
           }
+          this.wake();
         }
-        if (changed) this.reindex();
       })().finally(() => {
         this.refreshing = null;
+        this.wake();
       });
     }
     return this.refreshing;
+  }
+
+  private wake(): void {
+    const w = this.waiters;
+    this.waiters = [];
+    for (const f of w) f();
+  }
+
+  /** Wait until `cond` holds, re-checking after every list that finishes loading, or until the refresh ends. */
+  private async until(cond: () => boolean, p: Promise<void>): Promise<void> {
+    let over = false;
+    void p.then(() => (over = true));
+    while (!cond() && !over) await Promise.race([new Promise<void>((r) => this.waiters.push(r)), p]);
   }
 
   /** Resolves when no refresh is running (for tests and shutdown). */
@@ -143,16 +164,22 @@ export class SanctionsStore {
   async ensure(): Promise<void> {
     const due = this.sources.some((s) => this.isDue(s));
     const critical = this.sources.filter((s) => s.def.critical);
-    const needWait = critical.some((s) => this.age(s) >= MAX_AGE_MS);
-    if (due) {
-      const p = this.refresh(true);
-      if (needWait) await p;
-      else void p;
+    if (due) void this.refresh(true);
+    const p = this.refreshing;
+    if (p) {
+      // Right after start the slow lists are still downloading. Give them a bounded wait so early answers are not
+      // missing lists, but never make a caller wait out the 50 MB UK file: answer from what is loaded and say so.
+      if (this.sources.some((s) => s.loadedAt === undefined && s.lastError === undefined)) await Promise.race([p, new Promise((r) => setTimeout(r, Math.max(0, this.initialWaitMs - (Date.now() - (this.firstStart ?? Date.now())))).unref())]);
+      // no OFAC SDN yet: nothing to answer from, so wait for that one list (not for the slow ones after it)
+      await this.until(() => !critical.some((s) => this.age(s) >= MAX_AGE_MS), p);
     }
     const stale = critical.filter((s) => this.age(s) >= MAX_AGE_MS);
     if (stale.length) {
-      throw new HttpError(503, "lists_stale", {
-        message: `${stale.map((s) => s.def.label).join(", ")} could not be refreshed and is older than ${MAX_AGE_MS / 3_600_000} hours; refusing to screen against stale data`,
+      const never = stale.every((s) => s.loadedAt === undefined);
+      throw new HttpError(503, never ? "lists_loading" : "lists_stale", {
+        message: never
+          ? `${stale.map((s) => s.def.label).join(", ")} has not loaded yet; retry shortly`
+          : `${stale.map((s) => s.def.label).join(", ")} could not be refreshed and is older than ${MAX_AGE_MS / 3_600_000} hours; refusing to screen against stale data`,
         lists: stale.map((s) => ({ list: s.def.label, loaded_at: s.loadedAt === undefined ? "never" : new Date(s.loadedAt).toISOString(), last_error: s.lastError ?? "" })),
       });
     }

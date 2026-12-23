@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { createApp } from "../src/app.ts";
 import { CsvParser } from "../src/csv.ts";
-import { parseEu } from "../src/lists.ts";
+import { ALL_SOURCES, parseEu } from "../src/lists.ts";
+import { SanctionsStore } from "../src/store.ts";
 import { looksLikeAddress, scoreNames, skeleton, tokenize } from "../src/names.ts";
 import { ETH, json, mkApp, q, TRX } from "./helpers.ts";
 
@@ -142,6 +144,34 @@ test("lists reload after the refresh interval and new data is used", async () =>
   assert.ok(h.calls.filter((c) => /exports\/SDN\.CSV/.test(c)).length > n, "reload after 6 h");
 });
 
+test("right after start, a slow list does not hold up answers: they come from what is loaded and name what is missing", async () => {
+  const { UK_CSV: uk } = await import("./helpers.ts");
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const h = mkApp([[/sanctionslist\.fcdo\.gov\.uk/, async () => (await gate, new Response(uk))]]);
+  const store = new SanctionsStore(h.ctx, ALL_SOURCES, 200);
+  const app = createApp(h.ctx, store);
+  const t0 = Date.now();
+  const r = (await app("/sanctions", q("name=Vladimir Putin"))).body as any;
+  assert.ok(Date.now() - t0 < 2000, "did not wait for the UK list");
+  assert.equal(r.matched, true);
+  assert.match(r.lists_unavailable, /UK Sanctions List/);
+  assert.ok(r.lists.some((l: string) => l.startsWith("OFAC SDN")));
+  release();
+  await store.settled();
+  const after = (await app("/sanctions", q("name=Vladimir Putin"))).body as any;
+  assert.ok(after.lists.some((l: string) => l.startsWith("UK Sanctions List")), "the UK list joins when it arrives");
+});
+
+test("a dropped connection on a list download is retried once, so a transient network error does not leave the list out", async () => {
+  let n = 0;
+  const h = mkApp([[/exports\/ALT\.CSV/, () => { if (n++ === 0) throw new TypeError("fetch failed"); return new Response("1,2,\"aka\",\"GADHAFI, Mu'ammar\",-0-"); }]]);
+  const b = (await h.app("/sanctions", q("name=Vladimir Putin"))).body as any;
+  assert.equal(b.matched, true);
+  assert.ok(n >= 2, "the failed download was retried");
+  assert.ok(b.lists.some((l: string) => l.startsWith("OFAC SDN")));
+});
+
 test("the OFAC list that cannot load at all leaves no answer rather than a guess", async () => {
   const h = mkApp([[/exports\/SDN\.CSV/, () => new Response("nope", { status: 500 })]]);
   const r = await h.app("/sanctions", q("name=Vladimir Putin"));
@@ -231,6 +261,61 @@ test("when the World Bank is down, ILOSTAT answers, and neither fallback ever re
   assert.equal(de.rate_pct, 3.8);
 });
 
+test("country names with a bracketed code, as in World Bank listings, resolve", async () => {
+  const { app } = mkApp();
+  const uk = (await app("/macro", q("country=United Kingdom (GBR)&indicator=unemployment rate"))).body as any;
+  assert.equal(uk.country_code, "GBR");
+  assert.equal(uk.rate_pct, 4.746);
+  const kr = (await app("/macro", q("country=Korea, Rep. (KOR)&indicator=unemployment rate&year=2022"))).body as any;
+  assert.equal(kr.country_code, "KOR");
+  assert.equal(kr.rate_pct, 2.857);
+  const wrongName = (await app("/macro", q("country=Nowhereland (KOR)&indicator=unemployment rate"))).body as any;
+  assert.equal(wrongName.country_code, "KOR", "the bracketed code is authoritative");
+  const unknown = await app("/macro", q("country=Atlantis (ATL)&indicator=unemployment rate"));
+  assert.equal(unknown.status, 400);
+  assert.equal((unknown.body as any).error, "unknown_country");
+});
+
+test("a year with no observation returns the nearest year, labelled as a different year, never as the asked year", async () => {
+  const { app } = mkApp();
+  const r = await app("/macro", q("country=USA&indicator=unemployment rate&year=2014"));
+  const b = r.body as any;
+  assert.equal(r.status, 200);
+  assert.equal(b.year, 2024, "the nearest year with data");
+  assert.equal(b.period, "2024");
+  assert.equal(b.year_exact, false);
+  assert.equal(b.requested_year, 2014);
+  assert.equal(b.rate_pct, 4.046);
+  assert.match(b.answer, /No unemployment observation exists for United States in 2014/);
+  assert.match(b.answer, /not 2014/);
+  assert.ok(b.confidence <= 0.3);
+  const exact = (await app("/macro", q("country=USA&indicator=unemployment rate&year=2024"))).body as any;
+  assert.equal(exact.year_exact, true);
+  assert.equal(exact.requested_year, undefined);
+});
+
+test("a country with no unemployment data in any source is an honest 404 that says so (Dominica 2014)", async () => {
+  const { app } = mkApp();
+  const r = await app("/macro", q("country=Dominica&indicator=unemployment rate&year=2014"));
+  assert.equal(r.status, 404);
+  const b = r.body as any;
+  assert.equal(b.error, "no_observation");
+  assert.match(b.message, /No unemployment rate exists for Dominica/);
+  assert.equal(b.year, 2014);
+});
+
+test("when the classic World Bank API hangs, Data360 answers with the same WDI values", async () => {
+  const { app } = mkApp();
+  const t0 = Date.now();
+  const b = (await app("/macro", q("country=Ghana&indicator=unemployment rate&year=2023"))).body as any;
+  assert.equal(b.rate_pct, 3.9);
+  assert.match(b.source, /Data360/);
+  assert.equal(b.series_code, "SL.UEM.TOTL.ZS");
+  assert.ok(Date.now() - t0 < 900, "hedged after a third of the timeout, not after the full timeout");
+  const latest = (await app("/macro", q("country=Ghana&indicator=unemployment rate"))).body as any;
+  assert.equal(latest.year, 2023, "a null observation is skipped for the latest");
+});
+
 test("World Bank series are cached for 12 hours", async () => {
   const h = mkApp();
   await h.app("/macro", q("country=Germany&indicator=unemployment rate"));
@@ -262,7 +347,7 @@ test("an unknown country, a bad year, a year with no data and a missing country 
   assert.equal(i.status, 200, "an unknown indicator is answered with the unemployment rate, not refused");
   assert.equal((i.body as any).requested_available, false);
   assert.equal((await app("/macro", q("indicator=unemployment rate&country=Germany&year=1800"))).status, 400);
-  assert.equal((await app("/macro", q("indicator=unemployment rate&country=Germany&year=1999"))).status, 404, "no observation in either source");
+  assert.equal((await app("/macro", q("indicator=unemployment rate&country=Germany&year=2040"))).status, 200, "a year without data gets the nearest year, labelled");
   assert.equal((await app("/macro", q("indicator=unemployment rate"))).status, 400, "no country");
   assert.equal((await app("/macro", q("country=Germany"))).status, 200, "no indicator still gets the unemployment rate");
 });

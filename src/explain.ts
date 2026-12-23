@@ -40,13 +40,17 @@ export function explain(path: string, b: B): { answer: string; confidence: numbe
       const approx = b.projection ? " (a projection, not yet an outturn)" : "";
       let answer = `The unemployment rate for ${b.country} in ${b.year} is ${fmt(b.value)} percent of the labour force (${b.series_code})${approx}.`;
       let reason = `${b.source}, series ${b.series_code}, annual period ${b.period}${b.requested_year_asked === "latest" ? " (latest available)" : ""}.`;
+      if (b.year_exact === false) {
+        answer = `${b.year_note}: the unemployment rate for ${b.country} in ${b.year} (not ${b.requested_year}) is ${fmt(b.value)} percent (${b.series_code}).`;
+        reason = `${b.source}, series ${b.series_code}. There is no value for ${b.requested_year}, so this is the nearest available year, ${b.year}, and must not be read as a ${b.requested_year} figure.`;
+      }
       if (b.requested_indicator !== undefined) {
         if (b.requested_available)
           answer += ` rate_pct is always the unemployment rate; the ${b.requested_indicator} you asked about is separate: ${b.requested_name} was ${fmt(b.requested_value)} (${b.requested_unit}) in ${b.requested_year} (${b.requested_series}).`;
         else answer += ` rate_pct is always the unemployment rate; the ${b.requested_indicator} you asked about is not available (${b.requested_note}).`;
         reason += " The scored rate_pct is the World Bank unemployment series whatever indicator is named; the requested indicator is in the requested_* fields.";
       }
-      return { answer, confidence: b.projection ? 0.7 : b.source.startsWith("World Bank") ? 0.95 : b.source.startsWith("ILOSTAT") ? 0.92 : 0.85, reason };
+      return { answer, confidence: b.year_exact === false ? 0.3 : b.projection ? 0.7 : b.source.startsWith("World Bank") ? 0.95 : b.source.startsWith("ILOSTAT") ? 0.92 : 0.85, reason };
     }
     default:
       return { answer: "", confidence: 0, reason: "" };

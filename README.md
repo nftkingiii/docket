@@ -28,6 +28,11 @@ Sources, all downloaded from their publishers and held in memory:
 needs attribution, and its default dataset is large for the memory budget. It mostly republishes the lists above. If it
 is ever added it should be opt-in and the licence stated to callers.
 
+**Start-up.** Each list is usable as soon as it is in (OFAC SDN first, the slow 50 MB UK file last). A request in the
+first 15 seconds waits for the lists still loading; after that, or if only OFAC SDN is in, it answers from what is loaded
+and names the rest in `lists_unavailable`. A request with no OFAC SDN at all waits for that one list. A download that
+fails is retried once at once, and a list that has never loaded is retried every 20 seconds.
+
 **Freshness.** Lists load at start and a list is reloaded once it is 6 hours old (`DOCKET_REFRESH_HOURS`), checked on
 each request and hourly by a timer. A list that fails to reload keeps its previous data and is retried after 5 minutes.
 A list older than 24 hours is dropped from screening and named in `lists_unavailable`. If the OFAC SDN list is that old,
@@ -73,8 +78,18 @@ balance`) is returned beside it in `requested_indicator`, `requested_value`, `re
 
 Country by name, ISO2 or ISO3 (World Bank names, plus aliases such as "USA", "UK", "South Korea", "Türkiye").
 
-Reliability: World Bank calls have a 20 s timeout and one retry, and series are cached for 12 hours. No macro data is
-prefetched.
+Country names may carry a World Bank style code in brackets (`United Kingdom (GBR)`, `Korea, Rep. (KOR)`): the code wins,
+else the name is used.
+
+A year with no observation: if the country has data for other years, the reply is 200 with the nearest year (the earlier
+one on a tie), `year_exact: false`, `requested_year`, a `year_note`, an answer that says "not <year>", and confidence 0.3.
+If the country has no unemployment data in any source at all (Dominica), it is a 404 `no_observation` that says so.
+Nothing is ever reported under a year it does not belong to.
+
+Reliability: the classic World Bank API sometimes returns a block page and, for small countries such as Dominica, hangs.
+Each request starts it, and if it has not answered within a third of the timeout, or has failed, asks World Bank
+Data360 (same WDI values, checked equal for Germany 2022 and 2025) and takes whichever answers first; ILOSTAT and the IMF
+follow. Series are cached for 12 hours. No macro data is prefetched.
 
 Refusals: unknown country 400 `unknown_country`, year outside 1960 to 2100 400 `bad_year`, no unemployment value in
 either source 404 `no_observation`, an upstream outage or block page 502 (never reported as "no data").
@@ -88,7 +103,7 @@ its SDMX endpoints need an exact dataflow and key per dataset, and the World Ban
 
 ```powershell
 npm ci
-npm test            # 22 offline tests with a fake fetch
+npm test            # 28 offline tests with a fake fetch
 npm run typecheck
 $env:PORT = 8100; npm start
 ```

@@ -59,6 +59,9 @@ export function createMacro(ctx: Ctx) {
   const WB = "https://api.worldbank.org/v2";
   const IMF = "https://www.imf.org/external/datamapper/api/v1";
   const ILO = "https://rplumber.ilo.org/data/indicator/";
+  const D360 = "https://data360api.worldbank.org/data360/data";
+  const ATTEMPT_MS = Math.min(ctx.timeoutMs, 12_000);
+  const HEDGE_MS = Math.min(3000, ctx.timeoutMs / 3);
   const ILO_ID = "UNE_2EAP_SEX_AGE_RT_A";
   let countries: { at: number; byKey: Map<string, Country> } | null = null;
   const wbCache = new TtlCache<Map<number, number>>(12 * 3_600_000, ctx.now, 400);
@@ -116,17 +119,68 @@ export function createMacro(ctx: Ctx) {
     return byKey;
   }
 
+  interface Series {
+    m: Map<number, number>;
+    via: "worldbank" | "data360";
+  }
+  const seriesVia = new WeakMap<Map<number, number>, Series["via"]>();
+
+  async function wbDirect(c: Country, code: string): Promise<Map<number, number>> {
+    // no date= parameter: the World Bank firewall rejects it for some clients, and the whole series is small
+    const j = (await getJson(ctx, `${WB}/country/${c.iso3}/indicator/${code}?format=json&per_page=100`, ATTEMPT_MS)) as [unknown, { date: string; value: number | null }[] | null];
+    const rows = Array.isArray(j) ? j[1] : null;
+    const out = new Map<number, number>();
+    for (const r of rows ?? []) if (typeof r.value === "number" && Number.isFinite(r.value)) out.set(Number(r.date), r.value);
+    return out;
+  }
+
+  /** World Bank Data360 serves the same WDI values as the classic API, from a separate front end. */
+  async function data360(c: Country, code: string): Promise<Map<number, number>> {
+    const id = "WB_WDI_" + code.replace(/\./g, "_");
+    const j = (await getJson(ctx, `${D360}?DATABASE_ID=WB_WDI&INDICATOR=${id}&REF_AREA=${c.iso3}&skip=0`, ATTEMPT_MS)) as { value?: Record<string, string | null>[] };
+    if (!Array.isArray(j.value)) throw new Error("bad_data360");
+    const out = new Map<number, number>();
+    for (const r of j.value) {
+      if (["SEX", "AGE", "URBANISATION"].some((d) => r[d] != null && r[d] !== "_T")) continue; // totals only
+      const v = Number(r.OBS_VALUE);
+      if (r.OBS_VALUE != null && r.OBS_VALUE !== "" && Number.isFinite(v)) out.set(Number(r.TIME_PERIOD), v);
+    }
+    return out;
+  }
+
+  /**
+   * The classic World Bank API answers in about a second, but it sometimes returns a block page and for some small
+   * countries hangs outright. Start it first; if it has not answered within HEDGE_MS, or has failed, ask Data360 as
+   * well and take whichever answers first. Both carry the same WDI values.
+   */
   async function wbSeries(c: Country, code: string): Promise<Map<number, number>> {
     const key = `${c.iso3}|${code}`;
     const hit = wbCache.get(key);
     if (hit) return hit;
-    // no date= parameter: the World Bank firewall rejects it for some clients, and the whole series is small
-    const j = (await api(`${WB}/country/${c.iso3}/indicator/${code}?format=json&per_page=100`)) as [unknown, { date: string; value: number | null }[] | null];
-    const rows = Array.isArray(j) ? j[1] : null;
-    const out = new Map<number, number>();
-    for (const r of rows ?? []) if (typeof r.value === "number" && Number.isFinite(r.value)) out.set(Number(r.date), r.value);
-    wbCache.set(key, out);
-    return out;
+    const m = await new Promise<Map<number, number>>((resolve, reject) => {
+      let failures = 0;
+      let started360 = false;
+      let done = false;
+      const fail = (e: unknown) => {
+        if (++failures >= 2 && !done) reject(e);
+        else if (!started360) start360();
+      };
+      const ok = (map: Map<number, number>, via: Series["via"]) => {
+        if (done) return;
+        done = true;
+        seriesVia.set(map, via);
+        resolve(map);
+      };
+      const start360 = () => {
+        if (started360) return;
+        started360 = true;
+        data360(c, code).then((r) => ok(r, "data360"), fail);
+      };
+      wbDirect(c, code).then((r) => ok(r, "worldbank"), fail);
+      setTimeout(() => !done && start360(), HEDGE_MS).unref();
+    });
+    wbCache.set(key, m);
+    return m;
   }
 
   async function imfSeries(c: Country, code: string): Promise<Map<number, number>> {
@@ -187,23 +241,45 @@ export function createMacro(ctx: Ctx) {
     series: string;
     url: string;
     projection: boolean;
+    /** false when the year asked for has no value and the nearest year was used instead */
+    exact: boolean;
   }
 
-  /** World Bank first, IMF second. null = neither has the value; throws only when the World Bank was unreachable and the IMF had nothing. */
-  async function observe(ind: Indicator, country: Country, year: number | null): Promise<Found | null> {
+  const wbLabel = (m: Map<number, number>): string => (seriesVia.get(m) === "data360" ? "World Bank Data360 (WDI)" : "World Bank World Development Indicators");
+
+  /** The year in `m` closest to `year`; the earlier one when two are equally close. */
+  const nearest = (m: Map<number, number>, year: number): Obs | null => {
+    let best: Obs | null = null;
+    for (const [y, v] of m) {
+      if (!best || Math.abs(y - year) < Math.abs(best.year - year) || (Math.abs(y - year) === Math.abs(best.year - year) && y < best.year)) best = { value: v, year: y };
+    }
+    return best;
+  };
+
+  /**
+   * World Bank (classic API or Data360), then ILOSTAT (unemployment only), then the IMF. null = no source has the value.
+   * With allowNearest and a year that no source has, the nearest year of the first source that has any data is returned
+   * with exact=false. Throws only when the World Bank was unreachable and nothing else had data.
+   */
+  async function observe(ind: Indicator, country: Country, year: number | null, allowNearest = false): Promise<Found | null> {
     let wbError = false;
+    let other: { m: Map<number, number>; source: string; series: string; url: string } | null = null;
+    const thisYear = new Date(ctx.now()).getUTCFullYear();
+    const wbUrl = `${WB}/country/${country.iso3}/indicator/${ind.wb}`;
     try {
-      const obs = pick(await wbSeries(country, ind.wb), year);
-      if (obs) return { obs, source: "World Bank World Development Indicators", series: ind.wb, url: `${WB}/country/${country.iso3}/indicator/${ind.wb}`, projection: false };
+      const m = await wbSeries(country, ind.wb);
+      const obs = pick(m, year);
+      if (obs) return { obs, source: wbLabel(m), series: ind.wb, url: wbUrl, projection: false, exact: true };
+      if (m.size) other = { m, source: wbLabel(m), series: ind.wb, url: wbUrl };
     } catch {
       wbError = true;
     }
-    const thisYear = new Date(ctx.now()).getUTCFullYear();
     if (ind === UNEMPLOYMENT && !country.aggregate) {
       try {
         const m = await iloSeries(country);
         const o = pick(year === null ? completed(m) : m, year);
-        if (o) return { obs: o, source: "ILOSTAT (ILO modelled estimates)", series: ILO_ID, url: `${ILO}?id=${ILO_ID}&ref_area=${country.iso3}`, projection: o.year >= thisYear };
+        if (o) return { obs: o, source: "ILOSTAT (ILO modelled estimates)", series: ILO_ID, url: `${ILO}?id=${ILO_ID}&ref_area=${country.iso3}`, projection: o.year >= thisYear, exact: true };
+        if (!other && m.size) other = { m: completed(m), source: "ILOSTAT (ILO modelled estimates)", series: ILO_ID, url: `${ILO}?id=${ILO_ID}&ref_area=${country.iso3}` };
       } catch {
         /* try the IMF */
       }
@@ -212,13 +288,30 @@ export function createMacro(ctx: Ctx) {
       try {
         const m = await imfSeries(country, ind.imf);
         const o = pick(year === null ? completed(m) : m, year);
-        if (o) return { obs: o, source: "IMF DataMapper (World Economic Outlook)", series: ind.imf, url: `${IMF}/${ind.imf}/${country.iso3}`, projection: o.year >= thisYear };
+        if (o) return { obs: o, source: "IMF DataMapper (World Economic Outlook)", series: ind.imf, url: `${IMF}/${ind.imf}/${country.iso3}`, projection: o.year >= thisYear, exact: true };
+        if (!other && m.size) other = { m: completed(m), source: "IMF DataMapper (World Economic Outlook)", series: ind.imf, url: `${IMF}/${ind.imf}/${country.iso3}` };
       } catch {
         /* the World Bank outcome decides below */
       }
     }
+    if (allowNearest && year !== null && other) {
+      const o = nearest(other.m, year);
+      if (o) return { obs: o, source: other.source, series: other.series, url: other.url, projection: false, exact: false };
+    }
     if (wbError) throw new Error("upstream_failure"); // never turn an outage into "no data"
     return null;
+  }
+
+  /** "United Kingdom (GBR)" and "Korea, Rep. (KOR)" style: the bracketed code wins, else the name. */
+  function resolveCountry(byKey: Map<string, Country>, raw: string): Country | undefined {
+    let name = raw.trim();
+    const code = /\(([A-Za-z]{2,3})\)\s*$/.exec(name);
+    if (code) {
+      const c = byKey.get(norm(code[1]!));
+      if (c) return c;
+      name = name.slice(0, code.index).trim();
+    }
+    return byKey.get(norm(name));
   }
 
   const UNEMPLOYMENT = INDICATORS[0]!;
@@ -240,11 +333,18 @@ export function createMacro(ctx: Ctx) {
       year = Number(rawYear);
     }
     const byKey = await loadCountries();
-    const country = byKey.get(norm(rawCountry));
+    const country = resolveCountry(byKey, rawCountry);
     if (!country) throw new HttpError(400, "unknown_country", { country: rawCountry });
 
-    const main = await observe(UNEMPLOYMENT, country, year);
-    if (!main) throw new HttpError(404, "no_observation", { indicator: UNEMPLOYMENT.key, country: country.name, year: year ?? "latest", series: UNEMPLOYMENT.wb });
+    const main = await observe(UNEMPLOYMENT, country, year, true);
+    if (!main)
+      throw new HttpError(404, "no_observation", {
+        indicator: UNEMPLOYMENT.key,
+        country: country.name,
+        year: year ?? "latest",
+        series: UNEMPLOYMENT.wb,
+        message: `No unemployment rate exists for ${country.name} in the World Bank (classic API and Data360), ILOSTAT or IMF data, for any year`,
+      });
     const value = round6(main.obs.value);
 
     const asked = rawInd ? INDICATORS.find((i) => i.aliases.includes(norm(rawInd)) || i.key === norm(rawInd) || i.wb.toLowerCase() === rawInd.toLowerCase()) : undefined;
@@ -291,6 +391,8 @@ export function createMacro(ctx: Ctx) {
       source: main.source,
       source_url: main.url,
       projection: main.projection,
+      year_exact: main.exact,
+      ...(main.exact ? {} : { requested_year: year, year_note: `No unemployment observation exists for ${country.name} in ${year}; ${main.obs.year} is the nearest year with data and is a different year` }),
       requested_year_asked: year ?? "latest",
       ...requested,
       retrieved_at: iso(ctx.now()),

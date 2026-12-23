@@ -301,4 +301,5 @@ export const euList: SourceDef = {
   load: async (ctx) => parseEu(await (await getList(ctx, EU_URL)).text()),
 };
 
-export const ALL_SOURCES: SourceDef[] = [ofacSdn, ofacCons, unList, ukList, euList];
+// the slow 50 MB UK file goes last so every other list is usable early
+export const ALL_SOURCES: SourceDef[] = [ofacSdn, unList, ofacCons, euList, ukList];

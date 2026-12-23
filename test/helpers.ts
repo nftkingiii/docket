@@ -49,8 +49,11 @@ export const WB_COUNTRIES = [
   { id: "LKA", iso2Code: "LK", name: "Sri Lanka", region: { id: "SAS" } },
   { id: "TUR", iso2Code: "TR", name: "Turkiye", region: { id: "ECS" } },
   { id: "SEN", iso2Code: "SN", name: "Senegal", region: { id: "SSF" } },
+  { id: "GHA", iso2Code: "GH", name: "Ghana", region: { id: "SSF" } },
+  { id: "DMA", iso2Code: "DM", name: "Dominica", region: { id: "LCN" } },
   { id: "WLD", iso2Code: "1W", name: "World", region: { id: "NA" } },
 ];
+export const d360 = (rows: [string, string | null][]) => json({ count: rows.length, value: rows.map(([TIME_PERIOD, OBS_VALUE]) => ({ TIME_PERIOD, OBS_VALUE, SEX: "_T", AGE: "_T", URBANISATION: "_T" })) });
 const wbSeries = (rows: [string, number | null][]) => json([{ page: 1, pages: 1, per_page: 100, total: rows.length }, rows.map(([date, value]) => ({ date, value }))]);
 
 let senFails = 1; // the first Senegal request times out; the retry succeeds
@@ -58,6 +61,7 @@ export const NOW0 = Date.parse("2026-12-17T12:00:00Z");
 
 export interface Harness {
   app: ReturnType<typeof createApp>;
+  ctx: Ctx;
   calls: string[];
   clock: { now: number };
   /** make every request to a URL pattern fail with the given status */
@@ -90,6 +94,16 @@ export function mkApp(extra: Route[] = []): Harness {
   [/country\/TUR\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2022", 10.5], ["2021", 12]])],
   [/country\/TUR\/indicator\/FP\.CPI\.TOTL\.ZG/, () => wbSeries([["2022", 72.3], ["2021", 19.6]])],
   [/country\/SEN\/indicator\/SL\.UEM\.TOTL\.ZS/, () => (senFails-- > 0 ? new Response("slow", { status: 504 }) : wbSeries([["2018", 3.453], ["2017", 3.1]]))],
+  [/data360api.*REF_AREA=SEN/, () => d360([["2018", "3.453"], ["2017", "3.1"]])],
+  [/country\/GBR\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 4.746], ["2024", 4.3]])],
+  [/country\/KOR\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 2.8], ["2022", 2.857]])],
+  // Ghana: the classic World Bank API hangs until aborted; Data360 answers
+  [/country\/GHA\/indicator/, (_u, init) => new Promise<Response>((_, rej) => init?.signal?.addEventListener("abort", () => rej(new Error("aborted"))))],
+  [/data360api.*REF_AREA=GHA/, () => d360([["2023", "3.9"], ["2022", "4.7"], ["2021", null as unknown as string]])],
+  // Dominica: no unemployment series anywhere
+  [/country\/DMA\/indicator/, () => wbSeries([["2014", null], ["2013", null]])],
+  [/data360api.*REF_AREA=DMA/, () => d360([])],
+  [/rplumber\.ilo\.org.*ref_area=DMA/, () => new Response("ref_area,source,indicator,sex,classif1,time,obs_value,obs_status\n")],
     [/country\/WLD\/indicator\/SL\.UEM\.TOTL\.ZS/, () => wbSeries([["2025", 4.9]])],
     [/datamapper\/api\/v1\/LUR/, () => json({ values: { LUR: { DEU: { "2025": 3.8, "2026": 4.0, "2031": 2.9 } } } })],
   ];
@@ -97,6 +111,7 @@ export function mkApp(extra: Route[] = []): Harness {
     now: () => clock.now,
     timeoutMs: 1000,
     listTimeoutMs: 1000,
+    retryDelayMs: 0,
     fetch: async (url, init) => {
       calls.push(url);
       if (broken) return new Response("down", { status: 503 });
@@ -104,7 +119,7 @@ export function mkApp(extra: Route[] = []): Harness {
       return new Response("not found", { status: 404 });
     },
   };
-  return { app: createApp(ctx), calls, clock, breakAll: (on) => (broken = on) };
+  return { app: createApp(ctx), ctx, calls, clock, breakAll: (on) => (broken = on) };
 }
 
 export const q = (s: string) => new URLSearchParams(s);
