@@ -50,6 +50,9 @@ export const WB_COUNTRIES = [
   { id: "TUR", iso2Code: "TR", name: "Turkiye", region: { id: "ECS" } },
   { id: "SEN", iso2Code: "SN", name: "Senegal", region: { id: "SSF" } },
   { id: "GHA", iso2Code: "GH", name: "Ghana", region: { id: "SSF" } },
+  { id: "NGA", iso2Code: "NG", name: "Nigeria", region: { id: "SSF" } },
+  { id: "BRA", iso2Code: "BR", name: "Brazil", region: { id: "LCN" } },
+  { id: "IND", iso2Code: "IN", name: "India", region: { id: "SAS" } },
   { id: "DMA", iso2Code: "DM", name: "Dominica", region: { id: "LCN" } },
   { id: "WLD", iso2Code: "1W", name: "World", region: { id: "NA" } },
 ];

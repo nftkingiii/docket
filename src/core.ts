@@ -9,6 +9,8 @@ export interface Ctx {
   listTimeoutMs: number;
   /** pause before the one retry of a failed list download (default 1500) */
   retryDelayMs?: number;
+  /** overall deadline of one /macro request (default 12000) */
+  macroDeadlineMs?: number;
 }
 
 export class HttpError extends Error {

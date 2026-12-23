@@ -66,15 +66,30 @@ caps the V8 heap at 320 MB, and the loader was run with a 256 MB cap to confirm 
 
 The intent scores only `rate_pct`, which its schema defines as the unemployment rate. So `rate_pct` is **always**
 World Bank `SL.UEM.TOTL.ZS` (ILO modelled) for the country and year, or the latest available year when none is given
-(`year` says which), whatever `indicator` says. Fallbacks: ILOSTAT (`UNE_2EAP_SEX_AGE_RT_A`, the same ILO modelled series,
+(`year` says which), whatever `indicator` says (see below for how it is labelled). Fallbacks: ILOSTAT (`UNE_2EAP_SEX_AGE_RT_A`, the same ILO modelled series,
 keyless), then the IMF DataMapper (`LUR`). Both publish projections, so with no year they stop at the last completed
 year. A bundled snapshot of the World Bank country list (`src/countries.json`) keeps country lookup working during a
 World Bank outage.
 
-Another indicator (`inflation`, `gdp growth`, `gdp`, `gdp per capita`, `population`, `government debt`, `current account
-balance`) is returned beside it in `requested_indicator`, `requested_value`, `requested_series`, `requested_year` and
-`requested_unit`, and `answer` says so. A name this miner does not serve (for example `T10Y2Y`) sets
-`requested_available: false`; it is never refused.
+**What the other fields describe.** `indicator`, `indicator_name`, `value`, `year`, `unit`, `series_code`, `source` and
+the `answer` always describe the series that was asked for, and only that series. Asking for `GDP` for Nigeria 2023
+returns `NY.GDP.MKTP.CD` and its value, never an unemployment figure under another name. `rate_pct` is still the
+unemployment rate, and when another indicator was asked it is labelled `rate_pct_indicator`, `rate_pct_series`,
+`rate_pct_year`, `rate_pct_source` and `rate_pct_year_exact`, and the `answer` says it is not the series asked for.
+Matching of the indicator name is exact (a table of aliases, a World Bank code also works); there is no fuzzy fallback.
+
+Served: unemployment rate, inflation (`FP.CPI.TOTL.ZG`), consumer price index (`cpi`, `FP.CPI.TOTL`), gdp growth,
+gdp, gdp per capita, population, government debt, current account balance, exports (current US$, and `exports % of gdp`),
+real interest rate, lending interest rate, deposit interest rate. A bare `interest rate` is ambiguous (policy,
+lending, deposit and real rates are different series) and is not mapped. A name that is not served (`T10Y2Y`,
+`happiness index`, `interest rate`) is a 200 with `indicator_available: false`, no `value`, no `series_code`, an
+`indicator_note` listing what is served, and `rate_pct` labelled as above. Set `DOCKET_STRICT_INDICATORS=1` to make it a
+400 `unknown_indicator` instead. A served indicator with no value for that country and year is also
+`indicator_available: false`; the nearest year of a different series is never substituted.
+
+**Time limits.** Every macro request has a 12 s overall deadline (504 `upstream_timeout`). The requested indicator is
+fetched in parallel with the unemployment rate and cut off after 8 s (reported unavailable, the rest of the reply still
+arrives). World Bank attempts are 8 s, ILOSTAT, the IMF and the country list 6 s, one attempt each.
 
 Country by name, ISO2 or ISO3 (World Bank names, plus aliases such as "USA", "UK", "South Korea", "Türkiye").
 
@@ -103,7 +118,7 @@ its SDMX endpoints need an exact dataflow and key per dataset, and the World Ban
 
 ```powershell
 npm ci
-npm test            # 28 offline tests with a fake fetch
+npm test            # 32 offline tests with a fake fetch
 npm run typecheck
 $env:PORT = 8100; npm start
 ```

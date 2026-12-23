@@ -15,14 +15,24 @@ interface Indicator {
 
 export const INDICATORS: Indicator[] = [
   { key: "unemployment rate", label: "Unemployment, total (% of total labour force, modelled ILO estimate)", wb: "SL.UEM.TOTL.ZS", imf: "LUR", unit: "percent", percent: true, aliases: ["unemployment", "unemployment rate", "jobless rate", "unemployment rate (%)"] },
-  { key: "inflation", label: "Inflation, consumer prices (annual %)", wb: "FP.CPI.TOTL.ZG", imf: "PCPIPCH", unit: "percent", percent: true, aliases: ["inflation", "cpi", "inflation rate", "consumer price inflation"] },
-  { key: "gdp growth", label: "GDP growth (annual %)", wb: "NY.GDP.MKTP.KD.ZG", imf: "NGDP_RPCH", unit: "percent", percent: true, aliases: ["gdp growth", "real gdp growth", "gdp growth rate", "economic growth"] },
-  { key: "gdp", label: "GDP (current US$)", wb: "NY.GDP.MKTP.CD", imf: "NGDPD", unit: "current US dollars", percent: false, aliases: ["gdp", "gross domestic product", "nominal gdp"] },
-  { key: "gdp per capita", label: "GDP per capita (current US$)", wb: "NY.GDP.PCAP.CD", imf: "NGDPDPC", unit: "current US dollars", percent: false, aliases: ["gdp per capita", "gdp per head"] },
+  { key: "inflation", label: "Inflation, consumer prices (annual %)", wb: "FP.CPI.TOTL.ZG", imf: "PCPIPCH", unit: "percent", percent: true, aliases: ["inflation", "inflation rate", "annual inflation", "consumer price inflation"] },
+  { key: "gdp growth", label: "GDP growth (annual %)", wb: "NY.GDP.MKTP.KD.ZG", imf: "NGDP_RPCH", unit: "percent", percent: true, aliases: ["gdp growth", "real gdp growth", "gdp growth rate", "gdp growth annual", "economic growth", "growth rate of gdp"] },
+  { key: "gdp", label: "GDP (current US$)", wb: "NY.GDP.MKTP.CD", imf: "NGDPD", unit: "current US dollars", percent: false, aliases: ["gdp", "gross domestic product", "nominal gdp", "gdp current us", "gdp current usd", "gdp usd", "gdp us"] },
+  { key: "gdp per capita", label: "GDP per capita (current US$)", wb: "NY.GDP.PCAP.CD", imf: "NGDPDPC", unit: "current US dollars", percent: false, aliases: ["gdp per capita", "gdp per head", "gross domestic product per capita", "per capita gdp", "gdp per capita current us"] },
   { key: "population", label: "Population, total", wb: "SP.POP.TOTL", unit: "people", percent: false, aliases: ["population", "total population"] },
   { key: "government debt", label: "Central government debt, total (% of GDP)", wb: "GC.DOD.TOTL.GD.ZS", imf: "GGXWDG_NGDP", unit: "percent of GDP", percent: true, aliases: ["government debt", "public debt", "debt to gdp", "national debt"] },
   { key: "current account balance", label: "Current account balance (% of GDP)", wb: "BN.CAB.XOKA.GD.ZS", imf: "BCA_NGDPD", unit: "percent of GDP", percent: true, aliases: ["current account balance", "current account", "current account to gdp"] },
 ];
+
+const EXTRA: Indicator[] = [
+  { key: "consumer price index", label: "Consumer price index (2010 = 100)", wb: "FP.CPI.TOTL", unit: "index, 2010 = 100", percent: false, aliases: ["cpi", "consumer price index", "consumer prices index", "cpi index", "consumer price index 2010 100"] },
+  { key: "exports of goods and services", label: "Exports of goods and services (current US$)", wb: "NE.EXP.GNFS.CD", unit: "current US dollars", percent: false, aliases: ["exports", "exports of goods and services", "export", "total exports", "exports usd", "exports current us"] },
+  { key: "exports of goods and services (% of GDP)", label: "Exports of goods and services (% of GDP)", wb: "NE.EXP.GNFS.ZS", unit: "percent of GDP", percent: true, aliases: ["exports gdp", "exports of gdp", "exports as a share of gdp", "exports percent gdp", "exports to gdp", "exports of goods and services gdp", "exports percent of gdp", "exports share of gdp"] },
+  { key: "real interest rate", label: "Real interest rate (%)", wb: "FR.INR.RINR", unit: "percent", percent: true, aliases: ["real interest rate", "real interest rate percent"] },
+  { key: "lending interest rate", label: "Lending interest rate (%)", wb: "FR.INR.LEND", unit: "percent", percent: true, aliases: ["lending interest rate", "lending rate", "interest rate lending", "bank lending rate", "prime rate"] },
+  { key: "deposit interest rate", label: "Deposit interest rate (%)", wb: "FR.INR.DPST", unit: "percent", percent: true, aliases: ["deposit interest rate", "deposit rate"] },
+];
+INDICATORS.push(...EXTRA);
 
 const norm = (s: string): string => s.toLowerCase().normalize("NFKD").replace(/\p{M}+/gu, "").replace(/[^a-z0-9]+/g, " ").trim();
 
@@ -60,28 +70,20 @@ export function createMacro(ctx: Ctx) {
   const IMF = "https://www.imf.org/external/datamapper/api/v1";
   const ILO = "https://rplumber.ilo.org/data/indicator/";
   const D360 = "https://data360api.worldbank.org/data360/data";
-  const ATTEMPT_MS = Math.min(ctx.timeoutMs, 12_000);
+  const ATTEMPT_MS = Math.min(ctx.timeoutMs, 8000);
+  const SLOW_MS = Math.min(ctx.timeoutMs, 6000); // ILOSTAT, IMF and the country list: one attempt each
   const HEDGE_MS = Math.min(3000, ctx.timeoutMs / 3);
   const ILO_ID = "UNE_2EAP_SEX_AGE_RT_A";
   let countries: { at: number; byKey: Map<string, Country> } | null = null;
   const wbCache = new TtlCache<Map<number, number>>(12 * 3_600_000, ctx.now, 400);
   const imfCache = new TtlCache<Record<string, Record<string, number>>>(12 * 3_600_000, ctx.now, 30);
 
-  /** one retry: the World Bank is sometimes slow or briefly blocks */
-  const api = async (url: string): Promise<unknown> => {
-    try {
-      return await getJson(ctx, url);
-    } catch {
-      return await getJson(ctx, url);
-    }
-  };
-
   async function loadCountries(): Promise<Map<string, Country>> {
     if (countries && ctx.now() - countries.at < DAY) return countries.byKey;
     let rows: CountryRow[];
     let live = true;
     try {
-      const j = (await api(`${WB}/country/all?format=json&per_page=400`)) as [unknown, CountryRow[]];
+      const j = (await getJson(ctx, `${WB}/country/all?format=json&per_page=400`, SLOW_MS)) as [unknown, CountryRow[]];
       if (!Array.isArray(j) || !j[1]?.length) throw new Error("bad_country_list");
       rows = j[1];
     } catch {
@@ -186,7 +188,7 @@ export function createMacro(ctx: Ctx) {
   async function imfSeries(c: Country, code: string): Promise<Map<number, number>> {
     let all = imfCache.get(code);
     if (!all) {
-      const j = (await api(`${IMF}/${code}`)) as { values?: Record<string, Record<string, Record<string, number>>> };
+      const j = (await getJson(ctx, `${IMF}/${code}`, SLOW_MS)) as { values?: Record<string, Record<string, Record<string, number>>> };
       all = j.values?.[code];
       if (!all) throw new Error("bad_imf");
       imfCache.set(code, all);
@@ -202,7 +204,7 @@ export function createMacro(ctx: Ctx) {
     const hit = wbCache.get(key);
     if (hit) return hit;
     const url = `${ILO}?id=${ILO_ID}&ref_area=${c.iso3}&sex=SEX_T&classif1=AGE_YTHADULT_YGE15&format=.csv`;
-    const r = await ctx.fetch(url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(ctx.timeoutMs) });
+    const r = await ctx.fetch(url, { headers: { "user-agent": UA }, signal: AbortSignal.timeout(SLOW_MS) });
     if (!r.ok) throw new Error(`http_${r.status}`);
     const out = new Map<number, number>();
     let cols: string[] | null = null;
@@ -315,6 +317,19 @@ export function createMacro(ctx: Ctx) {
   }
 
   const UNEMPLOYMENT = INDICATORS[0]!;
+  const MAIN_MS = ctx.macroDeadlineMs ?? 12_000;
+  const REQ_MS = Math.min(8000, Math.round(MAIN_MS * 0.66));
+  const STRICT = process.env.DOCKET_STRICT_INDICATORS === "1";
+  const findIndicator = (raw: string): Indicator | undefined => {
+    const n = norm(raw);
+    return INDICATORS.find((i) => i.aliases.includes(n) || norm(i.key) === n || i.wb.toLowerCase() === raw.trim().toLowerCase());
+  };
+  const withDeadline = <T>(p: Promise<T>, ms: number, onTimeout: () => T | Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const t = setTimeout(() => new Promise<T>((r) => r(onTimeout())).then(resolve, reject), ms);
+      t.unref();
+      p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
+    });
   const round6 = (n: number): number => Math.round(n * 1e6) / 1e6;
 
   /**
@@ -332,12 +347,40 @@ export function createMacro(ctx: Ctx) {
       if (!/^\d{4}$/.test(rawYear) || Number(rawYear) < 1960 || Number(rawYear) > 2100) throw new HttpError(400, "bad_year", { year: rawYear, min: 1960, max: 2100 });
       year = Number(rawYear);
     }
+    const asked = rawInd ? findIndicator(rawInd) : undefined;
+    if (STRICT && rawInd && !asked) throw new HttpError(400, "unknown_indicator", { indicator: rawInd, supported: INDICATORS.map((i) => i.key) });
+
+    return withDeadline(run(rawInd, asked, rawCountry, year), MAIN_MS, () => {
+      throw new HttpError(504, "upstream_timeout", { message: `The data sources did not answer within ${Math.round((MAIN_MS / 1000) * 10) / 10} seconds`, country: rawCountry, indicator: rawInd || UNEMPLOYMENT.key });
+    });
+  };
+
+  /**
+   * Top-level indicator/value/year/unit/series_code/source describe the series that was asked for, and only that series;
+   * an indicator with no mapping gets no value at all. rate_pct is the scored field of the intent and is always the World
+   * Bank unemployment rate, labelled as such in rate_pct_*.
+   */
+  async function run(rawInd: string, asked: Indicator | undefined, rawCountry: string, year: number | null): Promise<Record<string, unknown>> {
     const byKey = await loadCountries();
     const country = resolveCountry(byKey, rawCountry);
     if (!country) throw new HttpError(400, "unknown_country", { country: rawCountry });
 
-    const main = await observe(UNEMPLOYMENT, country, year, true);
-    if (!main)
+    const other = asked && asked !== UNEMPLOYMENT ? asked : undefined;
+    const mainP = observe(UNEMPLOYMENT, country, year, true).then(
+      (f) => ({ f, err: undefined as unknown }),
+      (err: unknown) => ({ f: null as Found | null, err }),
+    );
+    const reqP: Promise<{ f: Found | null; timedOut: boolean }> = other
+      ? withDeadline(
+          observe(other, country, year).then((f) => ({ f, timedOut: false }), () => ({ f: null, timedOut: false })),
+          REQ_MS,
+          (): { f: Found | null; timedOut: boolean } => ({ f: null, timedOut: true }),
+        )
+      : Promise.resolve({ f: null, timedOut: false });
+    const [{ f: main, err }, req] = await Promise.all([mainP, reqP]);
+
+    if (!main && !req.f) {
+      if (err) throw err;
       throw new HttpError(404, "no_observation", {
         indicator: UNEMPLOYMENT.key,
         country: country.name,
@@ -345,57 +388,65 @@ export function createMacro(ctx: Ctx) {
         series: UNEMPLOYMENT.wb,
         message: `No unemployment rate exists for ${country.name} in the World Bank (classic API and Data360), ILOSTAT or IMF data, for any year`,
       });
-    const value = round6(main.obs.value);
-
-    const asked = rawInd ? INDICATORS.find((i) => i.aliases.includes(norm(rawInd)) || i.key === norm(rawInd) || i.wb.toLowerCase() === rawInd.toLowerCase()) : undefined;
-    const other = asked && asked !== UNEMPLOYMENT ? asked : undefined;
-    let req: Found | null = null;
-    if (other) {
-      try {
-        req = await observe(other, country, year);
-      } catch {
-        req = null;
-      }
-    }
-    const requested: Record<string, unknown> = {};
-    if (rawInd && !(asked === UNEMPLOYMENT)) {
-      requested.requested_indicator = rawInd;
-      if (req && other) {
-        Object.assign(requested, {
-          requested_name: other.label,
-          requested_value: round6(req.obs.value),
-          requested_year: req.obs.year,
-          requested_unit: other.unit,
-          requested_series: req.series,
-          requested_source: req.source,
-          requested_available: true,
-        });
-      } else {
-        requested.requested_available = false;
-        requested.requested_note = other ? `${other.label} has no value for ${country.name}${year ? ` in ${year}` : ""} in the World Bank or IMF data` : "not a series this miner serves; supported: " + INDICATORS.map((i) => i.key).join(", ");
-      }
     }
 
-    return {
-      indicator: UNEMPLOYMENT.key,
-      indicator_name: UNEMPLOYMENT.label,
+    const out: Record<string, unknown> = {};
+    const retrievedAt = iso(ctx.now());
+    const fields = (ind: Indicator, f: Found, exactYear: number | null) => ({
+      indicator: ind.key,
+      indicator_name: ind.label,
       country: country.name,
       country_code: country.iso3,
-      year: main.obs.year,
-      period: String(main.obs.year),
+      year: f.obs.year,
+      period: String(f.obs.year),
       frequency: "annual",
-      value,
-      rate_pct: value,
-      unit: UNEMPLOYMENT.unit,
-      series_code: main.series,
-      source: main.source,
-      source_url: main.url,
-      projection: main.projection,
-      year_exact: main.exact,
-      ...(main.exact ? {} : { requested_year: year, year_note: `No unemployment observation exists for ${country.name} in ${year}; ${main.obs.year} is the nearest year with data and is a different year` }),
-      requested_year_asked: year ?? "latest",
-      ...requested,
-      retrieved_at: iso(ctx.now()),
-    };
-  };
+      value: round6(f.obs.value),
+      unit: ind.unit,
+      series_code: f.series,
+      source: f.source,
+      source_url: f.url,
+      projection: f.projection,
+      year_exact: f.exact,
+      ...(f.exact ? {} : { requested_year: exactYear, year_note: `No ${ind.key} observation exists for ${country.name} in ${exactYear}; ${f.obs.year} is the nearest year with data and is a different year` }),
+    });
+
+    if (!rawInd || asked === UNEMPLOYMENT) {
+      Object.assign(out, fields(UNEMPLOYMENT, main!, year), { indicator_available: true, rate_pct: round6(main!.obs.value) });
+    } else {
+      const label = other?.label;
+      if (req.f && other) {
+        Object.assign(out, fields(other, req.f, year), { indicator_available: true });
+      } else {
+        Object.assign(out, {
+          indicator: rawInd,
+          country: country.name,
+          country_code: country.iso3,
+          indicator_available: false,
+          indicator_note: other
+            ? req.timedOut
+              ? `${label} could not be fetched in time for ${country.name}; no value is given`
+              : `${label} (${other.wb}) has no value for ${country.name}${year ? ` in ${year}` : ""} in the World Bank or IMF data`
+            : `"${rawInd}" is not a series this miner serves, so no value is given; supported: ${INDICATORS.map((i) => i.key).join(", ")}`,
+          indicator_asked: rawInd,
+          ...(other ? { series_code: other.wb } : {}),
+        });
+      }
+      if (main) {
+        Object.assign(out, {
+          rate_pct: round6(main.obs.value),
+          rate_pct_indicator: UNEMPLOYMENT.key,
+          rate_pct_name: UNEMPLOYMENT.label,
+          rate_pct_series: main.series,
+          rate_pct_year: main.obs.year,
+          rate_pct_source: main.source,
+          rate_pct_year_exact: main.exact,
+        });
+      } else {
+        out.rate_pct_available = false;
+      }
+    }
+    out.year_asked = year ?? "latest";
+    out.retrieved_at = retrievedAt;
+    return out;
+  }
 }

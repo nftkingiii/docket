@@ -204,38 +204,132 @@ test("unemployment: latest and a given year, with value, period, unit and series
   assert.equal(kr.country_code, "WLD");
 });
 
-test("rate_pct is always the unemployment rate; another indicator is answered beside it in requested_* (the five validator inputs)", async () => {
+test("the top-level fields describe the series asked for; rate_pct stays the labelled unemployment rate (the five validator inputs)", async () => {
   const { app } = mkApp();
   const us = (await app("/macro", q("country=US&indicator=T10Y2Y&year=2024"))).body as any;
-  assert.equal(us.rate_pct, 4.046, "an unknown FRED-style code is not refused");
-  assert.equal(us.year, 2024);
-  assert.equal(us.series_code, "SL.UEM.TOTL.ZS");
-  assert.equal(us.requested_indicator, "T10Y2Y");
-  assert.equal(us.requested_available, false);
-  assert.equal(us.requested_value, undefined);
-  assert.match(us.answer, /unemployment rate/);
-  assert.match(us.answer, /T10Y2Y/);
+  assert.equal(us.rate_pct, 4.046, "the scored field is still the unemployment rate");
+  assert.equal(us.rate_pct_indicator, "unemployment rate");
+  assert.equal(us.rate_pct_series, "SL.UEM.TOTL.ZS");
+  assert.equal(us.indicator_available, false);
+  assert.equal(us.value, undefined, "an unmapped indicator gets no value");
+  assert.equal(us.series_code, undefined, "and no other series is presented as the answer");
+  assert.equal(us.indicator, "T10Y2Y");
+  assert.match(us.answer, /^No value for "T10Y2Y"/);
+  assert.match(us.answer, /not the series you asked about/);
 
   const au = (await app("/macro", q("country=AUS&indicator=inflation"))).body as any;
   assert.equal(au.rate_pct, 4.2, "latest year, unemployment, not inflation");
-  assert.equal(au.year, 2025);
-  assert.equal(au.requested_value, 3.2);
-  assert.equal(au.requested_series, "FP.CPI.TOTL.ZG");
-  assert.equal(au.requested_available, true);
+  assert.equal(au.rate_pct_year, 2025);
+  assert.equal(au.indicator, "inflation");
+  assert.equal(au.value, 3.2);
+  assert.equal(au.series_code, "FP.CPI.TOTL.ZG");
+  assert.equal(au.indicator_available, true);
+  assert.match(au.answer, /^Inflation, consumer prices/);
 
   const sn = (await app("/macro", q("country=Senegal&indicator=unemployment rate&year=2018"))).body as any;
   assert.equal(sn.rate_pct, 3.453, "the first World Bank call fails and is retried");
-  assert.equal(sn.requested_indicator, undefined);
+  assert.equal(sn.value, 3.453);
+  assert.equal(sn.rate_pct_indicator, undefined, "no separate label when unemployment itself was asked");
 
   const lk = (await app("/macro", q("country=Sri Lanka&indicator=gdp growth&year=2023"))).body as any;
   assert.equal(lk.rate_pct, 4.7);
-  assert.equal(lk.requested_value, -2.3);
-  assert.equal(lk.requested_series, "NY.GDP.MKTP.KD.ZG");
+  assert.equal(lk.value, -2.3);
+  assert.equal(lk.series_code, "NY.GDP.MKTP.KD.ZG");
 
   const tr = (await app("/macro", q("country=T\u00fcrkiye&indicator=inflation&year=2022"))).body as any;
   assert.equal(tr.rate_pct, 10.5);
-  assert.equal(tr.requested_value, 72.3);
+  assert.equal(tr.value, 72.3);
   assert.match(tr.answer, /72\.3/);
+});
+
+// the series each indicator name must resolve to, and a value that identifies it in the fixtures
+const SPREAD: [string, string, string][] = [
+  ["GDP", "NY.GDP.MKTP.CD", "gdp"],
+  ["gdp growth", "NY.GDP.MKTP.KD.ZG", "gdp growth"],
+  ["GDP per capita", "NY.GDP.PCAP.CD", "gdp per capita"],
+  ["inflation", "FP.CPI.TOTL.ZG", "inflation"],
+  ["CPI", "FP.CPI.TOTL", "consumer price index"],
+  ["unemployment", "SL.UEM.TOTL.ZS", "unemployment rate"],
+  ["population", "SP.POP.TOTL", "population"],
+  ["lending interest rate", "FR.INR.LEND", "lending interest rate"],
+  ["real interest rate", "FR.INR.RINR", "real interest rate"],
+  ["government debt", "GC.DOD.TOTL.GD.ZS", "government debt"],
+  ["exports", "NE.EXP.GNFS.CD", "exports of goods and services"],
+  ["exports % of gdp", "NE.EXP.GNFS.ZS", "exports of goods and services (% of GDP)"],
+];
+
+test("every indicator name returns the series that was asked for, for several countries, and Nigeria GDP 2023 is not unemployment", async () => {
+  const h = mkApp([[/country\/(NGA|BRA|IND)\/indicator\/([A-Z0-9.]+)/, (u) => {
+    const m = /country\/(NGA|BRA|IND)\/indicator\/([A-Z0-9.]+)/.exec(u)!;
+    // a value that encodes country and series so a mix-up cannot go unnoticed
+    const seed = [...m[1]! + m[2]!].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 100003, 7);
+    return json([{ page: 1 }, [{ date: "2023", value: seed }, { date: "2022", value: seed - 1 }]]);
+  }]]);
+  const expected = (iso: string, code: string) => [...iso + code].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 100003, 7);
+  const ng = (await h.app("/macro", q("indicator=GDP&country=Nigeria&year=2023"))).body as any;
+  assert.equal(ng.series_code, "NY.GDP.MKTP.CD");
+  assert.equal(ng.indicator, "gdp");
+  assert.equal(ng.value, expected("NGA", "NY.GDP.MKTP.CD"));
+  assert.equal(ng.rate_pct_series, "SL.UEM.TOTL.ZS", "unemployment only appears under its own label");
+  assert.notEqual(ng.value, ng.rate_pct);
+  assert.match(ng.answer, /^GDP \(current US\$\) for Nigeria in 2023/);
+  for (const [country, iso] of [["Nigeria", "NGA"], ["Brazil", "BRA"], ["India", "IND"]] as const)
+    for (const [ask, code, key] of SPREAD) {
+      const r = (await h.app("/macro", q(`indicator=${encodeURIComponent(ask)}&country=${country}&year=2023`))).body as any;
+      assert.equal(r.series_code, code, `${ask} for ${country}`);
+      assert.equal(r.indicator, key, `${ask} for ${country}`);
+      assert.equal(r.value, expected(iso, code), `${ask} for ${country} must hold that series' own value`);
+      assert.equal(r.indicator_available, true);
+    }
+});
+
+test("an indicator with no mapping, or whose series has no value, gives no value and no other series", async () => {
+  const { app } = mkApp([[/country\/FRA\/indicator\/NY\.GDP\.MKTP\.CD/, () => json([{ page: 1 }, [{ date: "2020", value: null }]])], [/country\/FRA\/indicator/, () => json([{ page: 1 }, [{ date: "2023", value: 7.5 }]])]]);
+  for (const ind of ["happiness index", "bond yields", "gdp deflator", "gdpp", "interest rate", "interest"]) {
+    const r = (await app("/macro", q(`indicator=${encodeURIComponent(ind)}&country=Germany&year=2024`))).body as any;
+    assert.equal(r.indicator_available, false, ind);
+    assert.equal(r.value, undefined, ind);
+    assert.equal(r.series_code, undefined, ind);
+    assert.equal(r.indicator, ind);
+  }
+  const empty = (await app("/macro", q("indicator=gdp&country=Germany&year=2023"))).body as any;
+  assert.equal(empty.indicator_available, false, "mapped but empty: the nearest year of another series is not substituted either");
+  assert.equal(empty.series_code, "NY.GDP.MKTP.CD");
+  assert.equal(empty.value, undefined);
+  assert.match(empty.indicator_note, /has no value for Germany in 2023/);
+});
+
+test("DOCKET_STRICT_INDICATORS=1 refuses an unmapped indicator with a 400", async () => {
+  process.env.DOCKET_STRICT_INDICATORS = "1";
+  try {
+    const { app } = mkApp();
+    const r = await app("/macro", q("indicator=happiness index&country=Germany"));
+    assert.equal(r.status, 400);
+    assert.equal((r.body as any).error, "unknown_indicator");
+    assert.equal((await app("/macro", q("indicator=inflation&country=Germany"))).status, 200);
+  } finally {
+    delete process.env.DOCKET_STRICT_INDICATORS;
+  }
+});
+
+test("a requested series that hangs does not hold up or break the reply; the whole request has a deadline", async () => {
+  const h = mkApp([[/country\/DEU\/indicator\/NY\.GDP\.MKTP\.CD/, () => new Promise<Response>(() => {})], [/data360api.*NY_GDP_MKTP_CD/, () => new Promise<Response>(() => {})]]);
+  h.ctx.macroDeadlineMs = 600;
+  const app = createApp(h.ctx);
+  const t0 = Date.now();
+  const r = (await app("/macro", q("indicator=gdp&country=Germany&year=2024"))).body as any;
+  assert.ok(Date.now() - t0 < 900, "the requested lookup is cut short");
+  assert.equal(r.indicator_available, false);
+  assert.match(r.indicator_note, /could not be fetched in time/);
+  assert.equal(r.rate_pct, 3.4, "the unemployment rate still arrives");
+
+  const h2 = mkApp([[/country\/DEU\/indicator/, () => new Promise<Response>(() => {})], [/data360api/, () => new Promise<Response>(() => {})], [/rplumber|datamapper/, () => new Promise<Response>(() => {})]]);
+  h2.ctx.macroDeadlineMs = 400;
+  const t1 = Date.now();
+  const e = await createApp(h2.ctx)("/macro", q("indicator=unemployment rate&country=Germany&year=2024"));
+  assert.equal(e.status, 504);
+  assert.equal((e.body as any).error, "upstream_timeout");
+  assert.ok(Date.now() - t1 < 800);
 });
 
 test("no year gives the latest unemployment observation and says which year it is", async () => {
@@ -243,7 +337,7 @@ test("no year gives the latest unemployment observation and says which year it i
   const b = (await app("/macro", q("country=Germany&indicator=unemployment rate"))).body as any;
   assert.equal(b.rate_pct, 3.711);
   assert.equal(b.year, 2025);
-  assert.equal(b.requested_year_asked, "latest");
+  assert.equal(b.year_asked, "latest");
 });
 
 test("when the World Bank is down, ILOSTAT answers, and neither fallback ever reports a future year as the latest", async () => {
@@ -286,7 +380,7 @@ test("a year with no observation returns the nearest year, labelled as a differe
   assert.equal(b.year_exact, false);
   assert.equal(b.requested_year, 2014);
   assert.equal(b.rate_pct, 4.046);
-  assert.match(b.answer, /No unemployment observation exists for United States in 2014/);
+  assert.match(b.answer, /No unemployment rate observation exists for United States in 2014/);
   assert.match(b.answer, /not 2014/);
   assert.ok(b.confidence <= 0.3);
   const exact = (await app("/macro", q("country=USA&indicator=unemployment rate&year=2024"))).body as any;
@@ -344,8 +438,9 @@ test("an unknown country, a bad year, a year with no data and a missing country 
   assert.equal(c.status, 400);
   assert.equal((c.body as any).error, "unknown_country");
   const i = await app("/macro", q("indicator=happiness index&country=Germany"));
-  assert.equal(i.status, 200, "an unknown indicator is answered with the unemployment rate, not refused");
-  assert.equal((i.body as any).requested_available, false);
+  assert.equal(i.status, 200, "an unknown indicator is not refused (unless DOCKET_STRICT_INDICATORS=1)");
+  assert.equal((i.body as any).indicator_available, false);
+  assert.equal((i.body as any).value, undefined);
   assert.equal((await app("/macro", q("indicator=unemployment rate&country=Germany&year=1800"))).status, 400);
   assert.equal((await app("/macro", q("indicator=unemployment rate&country=Germany&year=2040"))).status, 200, "a year without data gets the nearest year, labelled");
   assert.equal((await app("/macro", q("indicator=unemployment rate"))).status, 400, "no country");
